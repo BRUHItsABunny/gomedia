@@ -5,7 +5,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/yapingcat/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/go-codec"
 )
 
 // TestTSDemuxerBasic tests basic demuxer functionality

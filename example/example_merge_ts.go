@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yapingcat/gomedia/go-mpeg2"
+	"github.com/BRUHItsABunny/gomedia/go-mpeg2"
 )
 
 // example_merge_ts merges all .ts files in a directory into a single output .ts file

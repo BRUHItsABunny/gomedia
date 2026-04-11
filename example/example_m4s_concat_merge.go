@@ -5,7 +5,7 @@ import (
 	"io"
 	"os"
 
-	mp4 "github.com/yapingcat/gomedia/go-mp4"
+	mp4 "github.com/BRUHItsABunny/gomedia/go-mp4"
 )
 
 // Usage examples:

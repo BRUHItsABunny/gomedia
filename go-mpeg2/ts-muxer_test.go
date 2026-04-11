@@ -5,7 +5,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/yapingcat/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/go-codec"
 )
 
 // Test data: Simple H.264 IDR frame with SPS, PPS, and IDR slice

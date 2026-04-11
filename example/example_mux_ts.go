@@ -5,8 +5,8 @@ import (
 	"io/ioutil"
 	"os"
 
-	"github.com/yapingcat/gomedia/go-codec"
-	"github.com/yapingcat/gomedia/go-mpeg2"
+	"github.com/BRUHItsABunny/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/go-mpeg2"
 )
 
 func main() {

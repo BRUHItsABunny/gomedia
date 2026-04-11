@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/yapingcat/gomedia/go-mp4"
+	"github.com/BRUHItsABunny/gomedia/go-mp4"
 )
 
 type cacheReaderSeeker struct {

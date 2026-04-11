@@ -7,9 +7,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/yapingcat/gomedia/go-codec"
-	"github.com/yapingcat/gomedia/go-mp4"
-	"github.com/yapingcat/gomedia/go-rtmp"
+	"github.com/BRUHItsABunny/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/go-mp4"
+	"github.com/BRUHItsABunny/gomedia/go-rtmp"
 )
 
 type TimestampAdjust struct {

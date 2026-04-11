@@ -3,12 +3,12 @@
  
 ## Installation
 ```
-go get github.com/yapingcat/gomedia
+go get github.com/BRUHItsABunny/gomedia
 ```
 
 
 ## H264/H265/AAC/VP8/VP9/OPUS/MP3
- [USAGE](https://github.com/yapingcat/gomedia/blob/main/go-codec/README.md)
+ [USAGE](https://github.com/BRUHItsABunny/gomedia/blob/main/go-codec/README.md)
   - decode sps/pps/vps/slice header
   - decode HEVCDecoderConfigurationRecord/AVCDecoderConfigurationRecord/AAC-ADTS/AudioSpecificConfiguration
   - encode HEVCDecoderConfigurationRecord/AVCDecoderConfigurationRecord/AAC-ADTS/AudioSpecificConfiguration
@@ -107,7 +107,7 @@ go get github.com/yapingcat/gomedia
 
 ## rtmp
   
-  [USAGE](https://github.com/yapingcat/gomedia/blob/main/go-rtmp/README.md)
+  [USAGE](https://github.com/BRUHItsABunny/gomedia/blob/main/go-rtmp/README.md)
   
   - support client/server
   - support play/publish

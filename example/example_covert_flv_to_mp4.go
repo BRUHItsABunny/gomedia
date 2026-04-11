@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/yapingcat/gomedia/go-codec"
-	"github.com/yapingcat/gomedia/go-flv"
-	"github.com/yapingcat/gomedia/go-mp4"
+	"github.com/BRUHItsABunny/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/go-flv"
+	"github.com/BRUHItsABunny/gomedia/go-mp4"
 )
 
 func main() {

@@ -6,7 +6,7 @@ import (
 	"os"
 	"sort"
 
-	webm "github.com/yapingcat/gomedia/go-webm"
+	webm "github.com/BRUHItsABunny/gomedia/go-webm"
 )
 
 // This example demonstrates how to merge two WebM files:
