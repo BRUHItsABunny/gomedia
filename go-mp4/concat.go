@@ -154,6 +154,12 @@ func (crs *concatReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return abs, nil
 }
 
+// NewConcatReadSeeker creates a virtual io.ReadSeeker that concatenates
+// multiple io.ReadSeeker sources into a single contiguous stream.
+func NewConcatReadSeeker(readers []io.ReadSeeker) (io.ReadSeeker, error) {
+	return newConcatReadSeeker(readers)
+}
+
 // MuxOption configures the output format for ConcatM4S and MergeM4S.
 type MuxOption func(*muxConfig)
 
