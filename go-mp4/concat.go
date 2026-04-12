@@ -326,10 +326,12 @@ func MergeM4S(w io.WriteSeeker, streams []M4SStream, options ...MuxOption) error
 		}
 	}
 
-	// Pre-read one packet from each demuxer and track first DTS for normalization
-	firstDts := make([]uint64, len(states))
-	firstDtsSet := make([]bool, len(states))
+	// Pre-read one packet from each demuxer and find the global origin
+	// (minimum first DTS across all streams) for normalization.
+	// Using a single origin preserves the time relationship between streams.
 	exhausted := make([]bool, len(states))
+	var globalOrigin uint64
+	globalOriginSet := false
 
 	for i := range states {
 		pkt, err := states[i].demuxer.ReadPacket()
@@ -341,8 +343,10 @@ func MergeM4S(w io.WriteSeeker, streams []M4SStream, options ...MuxOption) error
 			return err
 		}
 		states[i].pending = pkt
-		firstDts[i] = pkt.Dts
-		firstDtsSet[i] = true
+		if !globalOriginSet || pkt.Dts < globalOrigin {
+			globalOrigin = pkt.Dts
+			globalOriginSet = true
+		}
 	}
 
 	// Merge loop: pick the stream with the smallest pending DTS
@@ -354,7 +358,7 @@ func MergeM4S(w io.WriteSeeker, streams []M4SStream, options ...MuxOption) error
 			if exhausted[i] || states[i].pending == nil {
 				continue
 			}
-			normalizedDts := states[i].pending.Dts - firstDts[i]
+			normalizedDts := states[i].pending.Dts - globalOrigin
 			if bestIdx == -1 || normalizedDts < bestDts {
 				bestIdx = i
 				bestDts = normalizedDts
@@ -369,13 +373,12 @@ func MergeM4S(w io.WriteSeeker, streams []M4SStream, options ...MuxOption) error
 		key := trackKey{bestIdx, pkt.TrackId}
 		muxTrackId, ok := trackMap[key]
 		if !ok {
-			// Skip unknown track
 			goto readNext
 		}
 
 		{
-			normalizedPts := pkt.Pts - firstDts[bestIdx]
-			normalizedDts := pkt.Dts - firstDts[bestIdx]
+			normalizedPts := pkt.Pts - globalOrigin
+			normalizedDts := pkt.Dts - globalOrigin
 			if err := muxer.Write(muxTrackId, pkt.Data, normalizedPts, normalizedDts); err != nil {
 				return err
 			}
@@ -390,10 +393,6 @@ func MergeM4S(w io.WriteSeeker, streams []M4SStream, options ...MuxOption) error
 				continue
 			}
 			return err
-		}
-		if !firstDtsSet[bestIdx] {
-			firstDts[bestIdx] = nextPkt.Dts
-			firstDtsSet[bestIdx] = true
 		}
 		states[bestIdx].pending = nextPkt
 	}

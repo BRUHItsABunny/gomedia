@@ -89,7 +89,13 @@ func (mux *TSMuxer) AddStream(cid TS_STREAM_TYPE) uint16 {
 	sid := mux.stream_pid
 	tmpstream := NewPESStream(sid, cid)
 	mux.stream_pid++
-	mux.pat.pmts[0].streams = append(mux.pat.pmts[0].streams, tmpstream)
+	pmt := mux.pat.pmts[0]
+	pmt.streams = append(pmt.streams, tmpstream)
+	// Pre-assign PCR to the first video stream added so that the
+	// initial PAT/PMT has a valid pcr_pid even if audio writes first.
+	if pmt.pcr_pid == 0 && findPESIDByStreamType(cid) == PES_STREAM_VIDEO {
+		pmt.pcr_pid = sid
+	}
 	return sid
 }
 
@@ -284,15 +290,20 @@ func (mux *TSMuxer) writePES(pes *pes_stream, pmt *table_pmt, data []byte, pts u
 			adaptation.Random_access_indicator = 1
 		}
 
-		// Insert PCR on first packet of PCR stream, and enforce max 40ms interval
-		// (spec requires max 100ms, we use 40ms for safety margin)
+		// Insert PCR on PCR stream at most every 100ms (spec max).
+		// Always insert on the very first packet; thereafter only when
+		// enough time has elapsed.
 		currentTimeMs := dts / 90 // Convert from 90kHz to ms
 		if dts == 0 {
 			currentTimeMs = pts / 90
 		}
-		needPCR := firstPesPacket && pes.pid == pmt.pcr_pid
-		if !needPCR && pes.pid == pmt.pcr_pid && mux.lastPCRTime > 0 && currentTimeMs > mux.lastPCRTime+40 {
-			needPCR = true
+		needPCR := false
+		if pes.pid == pmt.pcr_pid {
+			if mux.lastPCRTime == 0 {
+				needPCR = true
+			} else if currentTimeMs > mux.lastPCRTime+100 {
+				needPCR = true
+			}
 		}
 
 		if needPCR {

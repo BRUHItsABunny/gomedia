@@ -268,8 +268,9 @@ func (demuxer *MovDemuxer) ReadHead() ([]TrackInfo, error) {
 		info.Height = track.height
 		info.Timescale = track.timescale
 		if len(track.samplelist) > 0 {
-			info.StartDts = track.samplelist[0].dts * 1000 / uint64(track.timescale)
-			info.EndDts = track.samplelist[len(track.samplelist)-1].dts * 1000 / uint64(track.timescale)
+			tsc := uint64(track.timescale)
+			info.StartDts = (track.samplelist[0].dts*1000 + tsc/2) / tsc
+			info.EndDts = (track.samplelist[len(track.samplelist)-1].dts*1000 + tsc/2) / tsc
 		}
 		infos = append(infos, info)
 	}
@@ -347,11 +348,12 @@ func (demuxer *MovDemuxer) ReadPacket() (*AVPacket, error) {
 			return nil, err
 		}
 		demuxer.readSampleIdx[whichTracki]++
+		ts := uint64(whichTrack.timescale)
 		avpkg := &AVPacket{
 			Cid:     whichTrack.cid,
 			TrackId: int(whichTrack.trackId),
-			Pts:     minTsSample.pts * 1000 / uint64(whichTrack.timescale),
-			Dts:     minTsSample.dts * 1000 / uint64(whichTrack.timescale),
+			Pts:     (minTsSample.pts*1000 + ts/2) / ts,
+			Dts:     (minTsSample.dts*1000 + ts/2) / ts,
 		}
 		if demuxer.OnRawSample != nil {
 			err := demuxer.OnRawSample(whichTrack.cid, sample, subSample)
@@ -410,9 +412,10 @@ func (demuxer *MovDemuxer) GetSyncTable(trackId uint32) ([]SyncSample, error) {
 
 	for i := 0; i < len(syncTable); i++ {
 		idx := track.stbltable.stss.sampleNumber[i] - 1
+		tsc := uint64(track.timescale)
 		syncTable[i] = SyncSample{
-			Pts:    track.samplelist[idx].pts * 1000 / uint64(track.timescale),
-			Dts:    track.samplelist[idx].dts * 1000 / uint64(track.timescale),
+			Pts:    (track.samplelist[idx].pts*1000 + tsc/2) / tsc,
+			Dts:    (track.samplelist[idx].dts*1000 + tsc/2) / tsc,
 			Offset: uint32(track.samplelist[idx].offset),
 			Size:   uint32(track.samplelist[idx].size),
 		}
