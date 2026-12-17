@@ -109,3 +109,27 @@ func TestOnPES(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+// Where two recordings are joined, the second can begin with the number that the first ended
+// with. That doesn't make its first packet a repeat.
+func TestOnPESJoined(t *testing.T) {
+	data := testmedia.Bytes(t, "small.ts", testmedia.Small)
+	count := func(data []byte) (found int) {
+		demuxer := NewTSDemuxer()
+		demuxer.OnPES = func(uint16, TS_STREAM_TYPE, []byte, uint64, uint64) error { found++; return nil }
+		if err := demuxer.Input(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	want := 2 * count(data)
+	for shift := byte(0); shift < 16; shift++ {
+		second := append([]byte(nil), data...)
+		for at := 3; at < len(second); at += 188 {
+			second[at] = second[at]&0xf0 | (second[at]+shift)&0x0f
+		}
+		if got := count(append(append([]byte(nil), data...), second...)); got != want {
+			t.Errorf("with the numbers moved by %d there are %d PES packets, want %d", shift, got, want)
+		}
+	}
+}

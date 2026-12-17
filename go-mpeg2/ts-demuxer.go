@@ -44,6 +44,8 @@ type tsstream struct {
 	// For OnPES: the number of the latest packet, and whether this one has a time.
 	counter byte
 	timed   bool
+	// previous is the content of the latest packet, to know a repeated one.
+	previous []byte
 }
 
 type tsprogram struct {
@@ -425,10 +427,12 @@ func (demuxer *TSDemuxer) flush() error {
 // whole handles a packet for OnPES.
 func (demuxer *TSDemuxer) whole(stream *tsstream, packet, payload []byte, begins bool) error {
 	counter := packet[3] & 0x0f
-	// The sender marked the packet as damaged, or repeats it.
-	if packet[1]&0x80 != 0 || (stream.begun && counter == stream.counter) {
+	// The sender marked the packet as damaged, or repeats it. The same number alone doesn't
+	// make it a repeat: another recording can begin with it.
+	if packet[1]&0x80 != 0 || (counter == stream.counter && bytes.Equal(payload, stream.previous)) {
 		return nil
 	}
+	stream.previous = append(stream.previous[:0], payload...)
 	switch {
 	case begins:
 		if err := demuxer.emitPES(stream); err != nil {
