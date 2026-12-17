@@ -3,7 +3,6 @@ package codec
 import (
 	"bytes"
 	"errors"
-	"fmt"
 )
 
 //mp3 file format
@@ -245,11 +244,12 @@ func DecodeMp3Head(data []byte) (*MP3FrameHead, error) {
 	head.Original = bs.GetBit()
 	head.Emphasis = uint8(bs.GetBits(2))
 
-	if head.Layer == LAYER_1 {
+	switch head.Layer {
+	case LAYER_1:
 		head.SampleSize = 384
-	} else if head.Layer == LAYER_2 {
+	case LAYER_2:
 		head.SampleSize = 1152
-	} else {
+	default:
 		if head.Version == VERSION_MPEG_1 {
 			head.SampleSize = 1152
 		} else {
@@ -277,7 +277,7 @@ func (mp3 *MP3FrameHead) GetChannelCount() int {
 }
 
 func (mp3 *MP3FrameHead) GetBitRate() int {
-	var i int = 0
+	var i = 0
 	if mp3.Version == VERSION_MPEG_2 || mp3.Version == VERSION_MPEG_2_5 {
 		i = 1
 	}
@@ -291,34 +291,46 @@ func (mp3 *MP3FrameHead) GetSampleRate() int {
 	return SampleRateTable[mp3.Version-1][mp3.SampleRateIndex]
 }
 
+// SplitMp3Frames calls onFrame for each frame in data. ID3 tags are skipped.
 func SplitMp3Frames(data []byte, onFrame func(head *MP3FrameHead, frame []byte)) error {
 	for len(data) > 0 {
-		if bytes.HasPrefix(data, []byte{'I', 'D', '3'}) {
-			if len(data) < 10 {
-				return errors.New("ID3V2 tag head must has 10 bytes")
-			}
-			fmt.Println("Get ID3 tag")
-			var size uint32 = uint32(data[7])
-			size = size<<7 | uint32(data[8])
-			size = size<<7 | uint32(data[9])
-			data = data[10+size:]
-			fmt.Println("tag size ", size)
-		} else if bytes.HasPrefix(data, []byte{'T', 'A', 'G'}) {
-			if len(data) < 128 {
-				return errors.New("ID3V1 must has 128 bytes")
-			}
-			data = data[128:]
-		} else {
-			head, err := DecodeMp3Head(data)
-			if err != nil {
-				fmt.Println(err)
-				return err
-			}
-			if onFrame != nil {
-				onFrame(head, data[:head.FrameSize])
-			}
-			data = data[head.FrameSize:]
+		tag, err := id3Size(data)
+		if err != nil {
+			return err
 		}
+		if tag > 0 {
+			data = data[tag:]
+			continue
+		}
+		head, err := DecodeMp3Head(data)
+		if err != nil {
+			return err
+		}
+		if head.FrameSize <= 0 || head.FrameSize > len(data) {
+			return errors.New("the mp3 frame is cut off")
+		}
+		if onFrame != nil {
+			onFrame(head, data[:head.FrameSize])
+		}
+		data = data[head.FrameSize:]
 	}
 	return nil
+}
+
+// id3Size returns how long the ID3 tag at the start of data is, 0 when there is none.
+func id3Size(data []byte) (int, error) {
+	size := 0
+	switch {
+	case bytes.HasPrefix(data, []byte("ID3")):
+		if len(data) < 10 {
+			return 0, errors.New("ID3V2 tag head must has 10 bytes")
+		}
+		size = 10 + (int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f))
+	case bytes.HasPrefix(data, []byte("TAG")):
+		size = 128
+	}
+	if size > len(data) {
+		return 0, errors.New("the ID3 tag is cut off")
+	}
+	return size, nil
 }

@@ -75,6 +75,28 @@ type SPS struct {
 	VuiParameters                        H264VuiParameters
 }
 
+// skipScalingLists skips the scaling lists of an SPS. Each of them can be left out.
+func skipScalingLists(bs *BitStream, fullChroma bool) {
+	lists := 8
+	if fullChroma {
+		lists = 12
+	}
+	for i := 0; i < lists; i++ {
+		if bs.GetBit() == 0 {
+			continue
+		}
+		size := 16
+		if i >= 6 {
+			size = 64
+		}
+		last, next := int64(8), int64(8)
+		for j := 0; j < size && next != 0; j++ {
+			next = (last + bs.ReadSE() + 256) % 256
+			last = next
+		}
+	}
+}
+
 func (sps *SPS) Decode(bs *BitStream) {
 	sps.Profile_idc = bs.Uint8(8)
 	sps.Constraint_set0_flag = bs.GetBit()
@@ -86,11 +108,8 @@ func (sps *SPS) Decode(bs *BitStream) {
 	sps.Reserved_zero_2bits = bs.Uint8(2)
 	sps.Level_idc = bs.Uint8(8)
 	sps.Seq_parameter_set_id = bs.ReadUE()
-	if sps.Profile_idc == 100 || sps.Profile_idc == 110 ||
-		sps.Profile_idc == 122 || sps.Profile_idc == 244 || sps.Profile_idc == 44 ||
-		sps.Profile_idc == 83 || sps.Profile_idc == 86 || sps.Profile_idc == 118 ||
-		sps.Profile_idc == 128 || sps.Profile_idc == 138 || sps.Profile_idc == 139 ||
-		sps.Profile_idc == 134 || sps.Profile_idc == 135 {
+	switch sps.Profile_idc {
+	case 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135:
 		sps.Chroma_format_idc = bs.ReadUE()
 		if sps.Chroma_format_idc == 3 {
 			sps.Separate_colour_plane_flag = bs.Uint8(1) //separate_colour_plane_flag
@@ -100,19 +119,15 @@ func (sps *SPS) Decode(bs *BitStream) {
 		bs.SkipBits(1)                            //qpprime_y_zero_transform_bypass_flag
 		seq_scaling_matrix_present_flag := bs.GetBit()
 		if seq_scaling_matrix_present_flag == 1 {
-			//seq_scaling_list_present_flag[i]
-			if sps.Chroma_format_idc == 3 {
-				bs.SkipBits(12)
-			} else {
-				bs.SkipBits(8)
-			}
+			skipScalingLists(bs, sps.Chroma_format_idc == 3)
 		}
 	}
 	sps.Log2_max_frame_num_minus4 = bs.ReadUE()
 	sps.Pic_order_cnt_type = bs.ReadUE()
-	if sps.Pic_order_cnt_type == 0 {
+	switch sps.Pic_order_cnt_type {
+	case 0:
 		sps.Log2_max_pic_order_cnt_lsb_minus4 = bs.ReadUE()
-	} else if sps.Pic_order_cnt_type == 1 {
+	case 1:
 		sps.Delta_pic_order_always_zero_flag = bs.GetBit()
 		sps.Offset_for_non_ref_pic = bs.ReadSE()         // offset_for_non_ref_pic
 		sps.Offset_for_top_to_bottom_field = bs.ReadSE() // offset_for_top_to_bottom_field
@@ -317,22 +332,29 @@ func GetH264Resolution(sps []byte) (width uint32, height uint32) {
 //   16       PPS size
 //   variable PPS NALU data
 
+func withoutStartCodes(sets [][]byte) [][]byte {
+	result := make([][]byte, len(sets))
+	for i, set := range sets {
+		result[i] = set
+		if start, code := FindStartCode(set, 0); start == 0 {
+			result[i] = set[int(code):]
+		}
+	}
+	return result
+}
+
 func CreateH264AVCCExtradata(spss [][]byte, ppss [][]byte) ([]byte, error) {
 
 	if len(spss) == 0 || len(ppss) == 0 {
 		return nil, errors.New("lack of sps or pps")
 	}
 
+	// Without changing what the caller has, and also for sets that have no start code.
+	spss, ppss = withoutStartCodes(spss), withoutStartCodes(ppss)
+	if len(spss[0]) < 4 {
+		return nil, errors.New("the sps is cut off")
+	}
 	extradata := make([]byte, 6, 256)
-	for i, sps := range spss {
-		start, sc := FindStartCode(sps, 0)
-		spss[i] = sps[start+int(sc):]
-	}
-
-	for i, pps := range ppss {
-		start, sc := FindStartCode(pps, 0)
-		ppss[i] = pps[start+int(sc):]
-	}
 
 	extradata[0] = 0x01
 	extradata[1] = spss[0][1]
@@ -356,10 +378,8 @@ func CreateH264AVCCExtradata(spss [][]byte, ppss [][]byte) ([]byte, error) {
 	var h264sps SPS
 	sodb := CovertRbspToSodb(spss[0][1:])
 	h264sps.Decode(NewBitStream(sodb))
-	if h264sps.Profile_idc == 100 ||
-		h264sps.Profile_idc == 110 ||
-		h264sps.Profile_idc == 122 ||
-		h264sps.Profile_idc == 144 {
+	// Every profile except for the three oldest ones has these fields.
+	if h264sps.Profile_idc != 66 && h264sps.Profile_idc != 77 && h264sps.Profile_idc != 88 {
 		tmp := make([]byte, 4)
 		tmp[0] = 0xFC | uint8(h264sps.Chroma_format_idc&0x03)
 		tmp[1] = 0xF8 | uint8(h264sps.Bit_depth_luma_minus8&0x07)
@@ -397,17 +417,20 @@ func CovertExtradata(extraData []byte) ([][]byte, [][]byte) {
 	return spss, ppss
 }
 
+// ConvertAnnexBToAVCC returns a NAL unit with its length in front of it, where annexb has a
+// start code. annexb is not changed.
 func ConvertAnnexBToAVCC(annexb []byte) []byte {
-	start, sc := FindStartCode(annexb, 0)
-	if sc == START_CODE_4 {
-		binary.BigEndian.PutUint32(annexb[start:], uint32(len(annexb)-4))
-		return annexb
-	} else {
-		avcc := make([]byte, 1+len(annexb))
-		binary.BigEndian.PutUint32(avcc, uint32(len(annexb)-3))
-		copy(avcc[4:], annexb[start+3:])
-		return avcc
+	return AppendAVCC(make([]byte, 0, len(annexb)+1), annexb)
+}
+
+// AppendAVCC is ConvertAnnexBToAVCC that adds the result to dst.
+func AppendAVCC(dst, annexb []byte) []byte {
+	if start, code := FindStartCode(annexb, 0); start >= 0 {
+		annexb = annexb[start+int(code):]
 	}
+	size := uint32(len(annexb))
+	dst = append(dst, byte(size>>24), byte(size>>16), byte(size>>8), byte(size))
+	return append(dst, annexb...)
 }
 
 func CovertAVCCToAnnexB(avcc []byte) {

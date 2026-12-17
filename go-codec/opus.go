@@ -170,13 +170,14 @@ func OpusPacketDuration(packet []byte) uint64 {
 	code := packet[0] & 0x03
 	frameCount := 0
 	var duration uint64
-	if code == 0 {
+	switch code {
+	case 0:
 		frameCount = 1
-	} else if code == 1 || code == 2 {
+	case 1, 2:
 		frameCount = 2
-	} else if code == 3 {
+	case 3:
 		frameCount = int(packet[1] & 0x1F)
-	} else {
+	default:
 		panic("code must <= 3")
 	}
 
@@ -188,7 +189,7 @@ func OpusPacketDuration(packet []byte) uint64 {
 	case config >= 16 && config < 32:
 		duration = uint64(frameCount * CELTOpusSampleSize[config%4])
 	default:
-		panic("unkown opus config")
+		panic("unknown opus config")
 	}
 
 	return duration
@@ -361,19 +362,20 @@ func (ctx *OpusContext) ParseExtranData(extraData []byte) error {
 	ctx.MapType = extraData[18]
 	var channel []byte
 	var order ChannelOrder
-	if ctx.MapType == 0 {
+	switch ctx.MapType {
+	case 0:
 		ctx.StreamCount = 1
 		ctx.StereoStreamCount = ctx.ChannelCount - 1
 		channel = []byte{0, 1}
 		order = defalutOrder
-	} else if ctx.MapType == 1 || ctx.MapType == 2 || ctx.MapType == 255 {
+	case 1, 2, 255:
 		ctx.StreamCount = int(extraData[19])
 		ctx.StereoStreamCount = int(extraData[20])
 		if ctx.MapType == 1 {
 			channel = extraData[21 : 21+ctx.ChannelCount]
 			order = vorbisOrder
 		}
-	} else {
+	default:
 		return errors.New("unsupport map type 255")
 	}
 	if len(channel) > 0 {

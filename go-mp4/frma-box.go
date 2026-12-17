@@ -18,6 +18,12 @@ func decodeFrmaBox(demuxer *MovDemuxer, size uint32) (err error) {
 			track.extra = new(h264ExtraData)
 		}
 		return
+	case mov_tag([4]byte{'h', 'v', 'c', '1'}), mov_tag([4]byte{'h', 'e', 'v', '1'}):
+		track.cid = MP4_CODEC_H265
+		if _, ok := track.extra.(*h265ExtraData); !ok {
+			track.extra = newh265ExtraData()
+		}
+		return
 	case mov_tag([4]byte{'m', 'p', '4', 'a'}):
 		track.cid = MP4_CODEC_AAC
 		if track.extra == nil {

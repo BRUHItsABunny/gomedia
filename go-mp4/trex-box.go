@@ -52,7 +52,6 @@ func (trex *TrackExtendsBox) Decode(r io.Reader) (offset int, err error) {
 	trex.DefaultSampleSize = binary.BigEndian.Uint32(buf[n:])
 	n += 4
 	trex.DefaultSampleFlags = binary.BigEndian.Uint32(buf[n:])
-	n += 4
 	return offset + 20, nil
 }
 
@@ -70,11 +69,4 @@ func (trex *TrackExtendsBox) Encode() (int, []byte) {
 	binary.BigEndian.PutUint32(buf[offset:], trex.DefaultSampleFlags)
 	offset += 4
 	return offset, buf
-}
-
-func makeTrexBox(track *mp4track) []byte {
-	trex := NewTrackExtendsBox(track.trackId)
-	trex.DefaultSampleDescriptionIndex = 1
-	_, boxData := trex.Encode()
-	return boxData
 }

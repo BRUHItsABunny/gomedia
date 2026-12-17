@@ -2,6 +2,7 @@ package mpeg2
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 
@@ -20,7 +21,9 @@ func TestTSDemuxerBasic(t *testing.T) {
 	}
 
 	// Write a single frame
-	muxer.Write(pid, testIDRFrame, 0, 0)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Demux
 	demuxer := NewTSDemuxer()
@@ -33,7 +36,7 @@ func TestTSDemuxerBasic(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -61,7 +64,9 @@ func TestTSDemuxerPESReassembly(t *testing.T) {
 		tsData.Write(pkg)
 	}
 
-	muxer.Write(pid, largeFrame, 0, 0)
+	if err := muxer.Write(pid, largeFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify multiple packets were generated
 	packetCount := tsData.Len() / TS_PAKCET_SIZE
@@ -77,7 +82,7 @@ func TestTSDemuxerPESReassembly(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -102,8 +107,12 @@ func TestTSDemuxerMultipleStreams(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		videoPTS := uint64(i * 33)
 		audioPTS := uint64(i * 23)
-		muxer.Write(videoPID, testIDRFrame, videoPTS, videoPTS)
-		muxer.Write(audioPID, testAACFrame, audioPTS, audioPTS)
+		if err := muxer.Write(videoPID, testIDRFrame, videoPTS, videoPTS); err != nil {
+			t.Fatal(err)
+		}
+		if err := muxer.Write(audioPID, testAACFrame, audioPTS, audioPTS); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Demux
@@ -114,7 +123,7 @@ func TestTSDemuxerMultipleStreams(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -141,7 +150,9 @@ func TestTSDemuxerTimestamps(t *testing.T) {
 	// Write frames with known timestamps (spread apart to ensure frame boundaries)
 	expectedPTS := []uint64{0, 100, 200, 300}
 	for _, pts := range expectedPTS {
-		muxer.Write(pid, testIDRFrame, pts, pts)
+		if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Demux
@@ -152,7 +163,7 @@ func TestTSDemuxerTimestamps(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -184,7 +195,9 @@ func TestTSDemuxerProbe(t *testing.T) {
 		tsData.Write(pkg)
 	}
 
-	muxer.Write(pid, testIDRFrame, 0, 0)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Add some garbage bytes at the beginning
 	var withGarbage bytes.Buffer
@@ -199,7 +212,7 @@ func TestTSDemuxerProbe(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(withGarbage.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -228,7 +241,9 @@ func TestTSDemuxerH264FrameBoundary(t *testing.T) {
 
 	for i, frame := range frames {
 		pts := uint64(i * 33)
-		muxer.Write(pid, frame, pts, pts)
+		if err := muxer.Write(pid, frame, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Demux and count frames
@@ -239,7 +254,7 @@ func TestTSDemuxerH264FrameBoundary(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -260,7 +275,9 @@ func TestTSDemuxerOnTSPacketCallback(t *testing.T) {
 		tsData.Write(pkg)
 	}
 
-	muxer.Write(pid, testIDRFrame, 0, 0)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Demux with OnTSPacket callback
 	demuxer := NewTSDemuxer()
@@ -271,7 +288,7 @@ func TestTSDemuxerOnTSPacketCallback(t *testing.T) {
 	demuxer.OnFrame = func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -289,7 +306,7 @@ func TestTSDemuxerEmptyStream(t *testing.T) {
 
 	// Empty reader should not error
 	err := demuxer.Input(bytes.NewReader([]byte{}))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Errorf("unexpected error from empty stream: %v", err)
 	}
 }
@@ -305,7 +322,7 @@ func TestTSDemuxerInvalidPacket(t *testing.T) {
 
 	err := demuxer.Input(bytes.NewReader(invalidPacket))
 	// Should handle gracefully (probe will try to find sync)
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Logf("demux result for invalid packet: %v", err)
 	}
 }
@@ -365,9 +382,15 @@ func TestTSDemuxerContinuityError(t *testing.T) {
 	}
 
 	// Write frames
-	muxer.Write(pid, testIDRFrame, 0, 0)
-	muxer.Write(pid, testPFrame, 33, 33)
-	muxer.Write(pid, testPFrame, 66, 66)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := muxer.Write(pid, testPFrame, 33, 33); err != nil {
+		t.Fatal(err)
+	}
+	if err := muxer.Write(pid, testPFrame, 66, 66); err != nil {
+		t.Fatal(err)
+	}
 
 	// Corrupt one packet's CC (skip a value)
 	// Find a video packet and corrupt its CC
@@ -394,7 +417,7 @@ func TestTSDemuxerContinuityError(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Logf("demux with CC error: %v", err)
 	}
 
@@ -417,9 +440,13 @@ func TestTSDemuxerLongDuration(t *testing.T) {
 	for i := 0; i < frameCount; i++ {
 		pts := uint64(i * 33)
 		if i%30 == 0 { // IDR every second
-			muxer.Write(pid, testIDRFrame, pts, pts)
+			if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+				t.Fatal(err)
+			}
 		} else {
-			muxer.Write(pid, testPFrame, pts, pts)
+			if err := muxer.Write(pid, testPFrame, pts, pts); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -433,7 +460,7 @@ func TestTSDemuxerLongDuration(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -464,9 +491,13 @@ func BenchmarkDemux(b *testing.B) {
 	for i := 0; i < 100; i++ {
 		pts := uint64(i * 33)
 		if i%30 == 0 {
-			muxer.Write(pid, testIDRFrame, pts, pts)
+			if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+				b.Fatal(err)
+			}
 		} else {
-			muxer.Write(pid, testPFrame, pts, pts)
+			if err := muxer.Write(pid, testPFrame, pts, pts); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 
@@ -476,7 +507,9 @@ func BenchmarkDemux(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		demuxer := NewTSDemuxer()
 		demuxer.OnFrame = func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {}
-		demuxer.Input(bytes.NewReader(tsBytes))
+		if err := demuxer.Input(bytes.NewReader(tsBytes)); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -500,7 +533,9 @@ func BenchmarkDemuxLargeFrames(b *testing.B) {
 
 	for i := 0; i < 10; i++ {
 		pts := uint64(i * 33)
-		muxer.Write(pid, largeFrame, pts, pts)
+		if err := muxer.Write(pid, largeFrame, pts, pts); err != nil {
+			b.Fatal(err)
+		}
 	}
 
 	tsBytes := tsData.Bytes()
@@ -509,6 +544,8 @@ func BenchmarkDemuxLargeFrames(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		demuxer := NewTSDemuxer()
 		demuxer.OnFrame = func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {}
-		demuxer.Input(bytes.NewReader(tsBytes))
+		if err := demuxer.Input(bytes.NewReader(tsBytes)); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

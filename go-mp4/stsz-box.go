@@ -49,9 +49,9 @@ func (stsz *SampleSizeBox) Decode(r io.Reader) (offset int, err error) {
 	stsz.stsz.sampleSize = binary.BigEndian.Uint32(tmp[:])
 	stsz.stsz.sampleCount = binary.BigEndian.Uint32(tmp[4:])
 	if stsz.stsz.sampleSize == 0 {
-		buf := make([]byte, stsz.stsz.sampleCount*4)
-		if _, err = io.ReadFull(r, buf); err != nil {
-			return
+		buf, err := readTable(r, stsz.stsz.sampleCount, 4)
+		if err != nil {
+			return offset, err
 		}
 		idx := 0
 		stsz.stsz.entrySizelist = make([]uint32, stsz.stsz.sampleCount)

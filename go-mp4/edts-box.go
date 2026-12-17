@@ -67,14 +67,12 @@ func (elst *EditListBox) Decode(r io.Reader) (offset int, err error) {
 	}
 	entryCount := binary.BigEndian.Uint32(entryCountBuf)
 	offset += 4
-	boxsize := uint32(0)
-	if elst.box.Version == 0 {
-		boxsize = 12 * entryCount
-	} else {
-		boxsize = 20 * entryCount
+	entrySize := 12
+	if elst.box.Version != 0 {
+		entrySize = 20
 	}
-	buf := make([]byte, boxsize)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := readTable(r, entryCount, entrySize)
+	if err != nil {
 		return 0, err
 	}
 	if elst.entrys == nil {
@@ -103,39 +101,64 @@ func (elst *EditListBox) Decode(r io.Reader) (offset int, err error) {
 	return offset + nn, nil
 }
 
+// showing is when a track is shown, in its timescale.
+type showing struct {
+	delay     uint64 // before the track begins
+	mediaTime int64  // of the first picture: it can be decoded some time before it is shown
+	length    uint64
+}
+
+// scheduleTracks works out when the tracks are shown. The first one of them starts at 0, and
+// the others as much later as their times say, so that picture and sound stay together.
+func scheduleTracks(tracks map[uint32]*mp4track) {
+	first := func(track *mp4track) uint64 {
+		pts := track.samplelist[0].pts
+		for _, sample := range track.samplelist {
+			if sample.pts < pts {
+				pts = sample.pts
+			}
+		}
+		return pts
+	}
+	origin, found := uint64(0), false
+	for _, track := range tracks {
+		if len(track.samplelist) == 0 {
+			continue
+		}
+		if pts := first(track); !found || pts < origin {
+			origin, found = pts, true
+		}
+	}
+	for _, track := range tracks {
+		if len(track.samplelist) == 0 {
+			continue
+		}
+		start, end := first(track), uint64(0)
+		for _, sample := range track.samplelist {
+			if sample.pts > end {
+				end = sample.pts
+			}
+		}
+		track.showing = showing{delay: start - origin, length: end - start + uint64(track.lastDelta())}
+		if dts := track.samplelist[0].dts; start > dts {
+			track.showing.mediaTime = int64(start - dts)
+		}
+	}
+}
+
 func makeElstBox(track *mp4track) (boxdata []byte) {
-	//startCt := track.samplelist[0].pts - track.samplelist[0].dts
-	delay := track.samplelist[0].pts * 1000 / uint64(track.timescale)
-	entryCount := 1
-	version := uint32(0)
-	boxSize := 12
+	entrys := []elstEntry{{segmentDuration: track.showing.length, mediaTime: track.showing.mediaTime, mediaRateInteger: 1}}
+	if track.showing.delay > 0 {
+		entrys = append([]elstEntry{{segmentDuration: track.showing.delay, mediaTime: -1, mediaRateInteger: 1}}, entrys...)
+	}
+	elst := NewEditListBox(0)
 	entrySize := 12
-	if delay > 0xFFFFFFFF {
-		version = 1
+	if track.showing.delay > 0xFFFFFFFF || track.showing.length > 0xFFFFFFFF || track.showing.mediaTime > 0x7FFFFFFF {
+		elst = NewEditListBox(1)
 		entrySize = 20
 	}
-	// if delay > 0 {
-	// 	entryCount += 1
-	// }
-	boxSize += 4 + entrySize*entryCount
-	elst := NewEditListBox(version)
-	elst.entrys = new(movelst)
-	elst.entrys.entryCount = uint32(entryCount)
-	elst.entrys.entrys = make([]elstEntry, entryCount)
-	// if entryCount > 1 {
-	// 	elst.entrys.entrys[0].segmentDuration = startCt
-	// 	elst.entrys.entrys[0].mediaTime = -1
-	// 	elst.entrys.entrys[0].mediaRateInteger = 0x0001
-	// 	elst.entrys.entrys[0].mediaRateFraction = 0
-	// }
-
-	//简单起见，mediaTime先固定为0,即不延迟播放
-	elst.entrys.entrys[entryCount-1].segmentDuration = uint64(track.duration)
-	elst.entrys.entrys[entryCount-1].mediaTime = 0
-	elst.entrys.entrys[entryCount-1].mediaRateInteger = 0x0001
-	elst.entrys.entrys[entryCount-1].mediaRateFraction = 0
-
-	elst.box.Box.Size = uint64(boxSize)
+	elst.entrys = &movelst{entryCount: uint32(len(entrys)), entrys: entrys}
+	elst.box.Box.Size = uint64(16 + entrySize*len(entrys))
 	_, boxdata = elst.Encode()
 	return
 }

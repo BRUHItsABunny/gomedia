@@ -109,6 +109,7 @@ type mp4track struct {
 	chanelCount uint8
 	samplelist  []sampleEntry
 	elst        *movelst
+	showing     showing
 	extra       extraData
 	lastSample  *sampleCache
 	writer      io.WriteSeeker
@@ -150,18 +151,19 @@ func newmp4track(cid MP4_CODEC_TYPE, writer io.WriteSeeker) *mp4track {
 		startDts:  0,
 	}
 
-	if cid == MP4_CODEC_H264 {
+	switch cid {
+	case MP4_CODEC_H264:
 		track.extra = new(h264ExtraData)
-	} else if cid == MP4_CODEC_H265 {
+	case MP4_CODEC_H265:
 		track.extra = newh265ExtraData()
-	} else if cid == MP4_CODEC_AAC {
+	case MP4_CODEC_AAC:
 		track.extra = new(aacExtraData)
 	}
 	return track
 }
 
 func (track *mp4track) addSampleEntry(entry sampleEntry) {
-	if len(track.samplelist) <= 1 {
+	if len(track.samplelist) == 0 {
 		track.duration = 0
 	} else {
 		delta := int64(entry.dts - track.samplelist[len(track.samplelist)-1].dts)
@@ -174,89 +176,53 @@ func (track *mp4track) addSampleEntry(entry sampleEntry) {
 	track.samplelist = append(track.samplelist, entry)
 }
 
+// makeStblTable makes the tables out of the list of samples.
 func (track *mp4track) makeStblTable() {
 	if track.stbltable == nil {
 		track.stbltable = new(movstbl)
 	}
-	sameSize := true
-	stts := new(movstts)
-	stts.entrys = make([]sttsEntry, 0)
-	movchunks := make([]movchunk, 0)
-	ctts := new(movctts)
-	ctts.entrys = make([]cttsEntry, 0)
-	ckn := uint32(0)
+	stts, ctts, stsz := new(movstts), new(movctts), track.makeSizes()
+	var chunks []movchunk
 	for i, sample := range track.samplelist {
-		sttsEntry := sttsEntry{sampleCount: 1, sampleDelta: 1}
-		cttsEntry := cttsEntry{sampleCount: 1, sampleOffset: uint32(sample.pts) - uint32(sample.dts)}
-		if i == len(track.samplelist)-1 {
-			stts.entrys = append(stts.entrys, sttsEntry)
-			stts.entryCount++
+		delta := uint32(1)
+		last := i == len(track.samplelist)-1
+		if last {
+			delta = track.lastDelta()
+		}
+		if !last && track.samplelist[i+1].dts >= sample.dts {
+			delta = uint32(track.samplelist[i+1].dts - sample.dts)
+		}
+		if n := len(stts.entrys); n > 0 && stts.entrys[n-1].sampleDelta == delta {
+			stts.entrys[n-1].sampleCount++
 		} else {
-			var delta uint64 = 1
-			if track.samplelist[i+1].dts >= sample.dts {
-				delta = track.samplelist[i+1].dts - sample.dts
-			}
-
-			if len(stts.entrys) > 0 && delta == uint64(stts.entrys[len(stts.entrys)-1].sampleDelta) {
-				stts.entrys[len(stts.entrys)-1].sampleCount++
-			} else {
-				sttsEntry.sampleDelta = uint32(delta)
-				stts.entrys = append(stts.entrys, sttsEntry)
-				stts.entryCount++
-			}
+			stts.entrys = append(stts.entrys, sttsEntry{sampleCount: 1, sampleDelta: delta})
 		}
 
-		if len(ctts.entrys) == 0 {
-			ctts.entrys = append(ctts.entrys, cttsEntry)
-			ctts.entryCount++
+		offset := uint32(sample.pts) - uint32(sample.dts)
+		if n := len(ctts.entrys); n > 0 && ctts.entrys[n-1].sampleOffset == offset {
+			ctts.entrys[n-1].sampleCount++
 		} else {
-			if ctts.entrys[len(ctts.entrys)-1].sampleOffset == cttsEntry.sampleOffset {
-				ctts.entrys[len(ctts.entrys)-1].sampleCount++
-			} else {
-				ctts.entrys = append(ctts.entrys, cttsEntry)
-				ctts.entryCount++
-			}
+			ctts.entrys = append(ctts.entrys, cttsEntry{sampleCount: 1, sampleOffset: offset})
 		}
-		if sameSize && i < len(track.samplelist)-1 && track.samplelist[i+1].size != track.samplelist[i].size {
-			sameSize = false
-		}
+
 		if i > 0 && sample.offset == track.samplelist[i-1].offset+track.samplelist[i-1].size {
-			movchunks[ckn-1].samplenum++
+			chunks[len(chunks)-1].samplenum++
 		} else {
-			ck := movchunk{chunknum: ckn, samplenum: 1, chunkoffset: sample.offset}
-			movchunks = append(movchunks, ck)
-			ckn++
+			chunks = append(chunks, movchunk{chunknum: uint32(len(chunks)), samplenum: 1, chunkoffset: sample.offset})
 		}
 	}
-	stsz := &movstsz{
-		sampleSize:  0,
-		sampleCount: uint32(len(track.samplelist)),
-	}
-	if sameSize {
-		stsz.sampleSize = uint32(track.samplelist[0].size)
-	} else {
-		stsz.entrySizelist = make([]uint32, stsz.sampleCount)
-		for i := 0; i < len(stsz.entrySizelist); i++ {
-			stsz.entrySizelist[i] = uint32(track.samplelist[i].size)
-		}
-	}
+	stts.entryCount, ctts.entryCount = uint32(len(stts.entrys)), uint32(len(ctts.entrys))
 
-	stsc := &movstsc{
-		entrys:     make([]stscEntry, len(movchunks)),
-		entryCount: 0,
-	}
-	for i, chunk := range movchunks {
-		if i == 0 || chunk.samplenum != movchunks[i-1].samplenum {
-			stsc.entrys[stsc.entryCount].firstChunk = chunk.chunknum + 1
-			stsc.entrys[stsc.entryCount].sampleDescriptionIndex = 1
-			stsc.entrys[stsc.entryCount].samplesPerChunk = chunk.samplenum
-			stsc.entryCount++
+	stsc := new(movstsc)
+	stco := &movstco{entryCount: uint32(len(chunks)), chunkOffsetlist: make([]uint64, len(chunks))}
+	for i, chunk := range chunks {
+		stco.chunkOffsetlist[i] = chunk.chunkoffset
+		if i == 0 || chunk.samplenum != chunks[i-1].samplenum {
+			stsc.entrys = append(stsc.entrys, stscEntry{firstChunk: chunk.chunknum + 1, sampleDescriptionIndex: 1, samplesPerChunk: chunk.samplenum})
 		}
 	}
-	stco := &movstco{entryCount: ckn, chunkOffsetlist: make([]uint64, ckn)}
-	for i := 0; i < int(stco.entryCount); i++ {
-		stco.chunkOffsetlist[i] = movchunks[i].chunkoffset
-	}
+	stsc.entryCount = uint32(len(stsc.entrys))
+
 	track.stbltable.stts = stts
 	track.stbltable.stsc = stsc
 	track.stbltable.stco = stco
@@ -264,6 +230,37 @@ func (track *mp4track) makeStblTable() {
 	if track.cid == MP4_CODEC_H264 || track.cid == MP4_CODEC_H265 {
 		track.stbltable.ctts = ctts
 	}
+}
+
+// lastDelta is how long the last sample takes. It isn't known, so it is taken to be like the
+// one before it.
+func (track *mp4track) lastDelta() uint32 {
+	if n := len(track.samplelist); n > 1 && track.samplelist[n-1].dts > track.samplelist[n-2].dts {
+		return uint32(track.samplelist[n-1].dts - track.samplelist[n-2].dts)
+	}
+	return 1
+}
+
+// makeSizes makes the table of sample sizes, which is one number when they are all the same.
+func (track *mp4track) makeSizes() *movstsz {
+	samples := track.samplelist
+	stsz := &movstsz{sampleCount: uint32(len(samples))}
+	if len(samples) == 0 {
+		return stsz
+	}
+	stsz.sampleSize = uint32(samples[0].size)
+	for _, sample := range samples {
+		if sample.size != samples[0].size {
+			stsz.sampleSize = 0
+		}
+	}
+	if stsz.sampleSize == 0 {
+		stsz.entrySizelist = make([]uint32, len(samples))
+		for i, sample := range samples {
+			stsz.entrySizelist[i] = uint32(sample.size)
+		}
+	}
+	return stsz
 }
 
 func (track *mp4track) makeEmptyStblTable() {
@@ -293,6 +290,54 @@ func (track *mp4track) writeSample(sample []byte, pts, dts uint64) (err error) {
 	return err
 }
 
+// hasParameterSet tells if there is already a set with the same id.
+func hasParameterSet(sets [][]byte, nalu []byte, id func([]byte) uint64) bool {
+	for _, set := range sets {
+		if id(set) == id(nalu) {
+			return true
+		}
+	}
+	return false
+}
+
+// setResolution takes the size of the picture from sps, unless the caller gave it.
+func (track *mp4track) setResolution(read func([]byte) (uint32, uint32), sps []byte) {
+	if track.width != 0 && track.height != 0 {
+		return
+	}
+	width, height := read(sps)
+	if track.width == 0 {
+		track.width = width
+	}
+	if track.height == 0 {
+		track.height = height
+	}
+}
+
+// writeLastSample writes the picture that was collected.
+func (track *mp4track) writeLastSample() error {
+	last := track.lastSample
+	offset, err := track.writer.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	size, err := track.writer.Write(last.cache)
+	if err != nil {
+		return err
+	}
+	track.addSampleEntry(sampleEntry{
+		pts:                    last.pts,
+		dts:                    last.dts,
+		size:                   uint64(size),
+		isKeyFrame:             last.isKey,
+		SampleDescriptionIndex: 1,
+		offset:                 uint64(offset),
+	})
+	last.cache = last.cache[:0]
+	last.hasVcl = false
+	return nil
+}
+
 func (track *mp4track) writeH264(h264 []byte, pts, dts uint64) (err error) {
 	h264extra, ok := track.extra.(*h264ExtraData)
 	if !ok {
@@ -302,58 +347,23 @@ func (track *mp4track) writeH264(h264 []byte, pts, dts uint64) (err error) {
 		nalu_type := codec.H264NaluType(nalu)
 		switch nalu_type {
 		case codec.H264_NAL_SPS:
-			spsid := codec.GetSPSIdWithStartCode(nalu)
-			for _, sps := range h264extra.spss {
-				if spsid == codec.GetSPSIdWithStartCode(sps) {
-					return true
-				}
+			if hasParameterSet(h264extra.spss, nalu, codec.GetSPSIdWithStartCode) {
+				return true
 			}
-			tmp := make([]byte, len(nalu))
-			copy(tmp, nalu)
-			h264extra.spss = append(h264extra.spss, tmp)
-			if track.width == 0 || track.height == 0 {
-				width, height := codec.GetH264Resolution(h264extra.spss[0])
-				if track.width == 0 {
-					track.width = width
-				}
-				if track.height == 0 {
-					track.height = height
-				}
-			}
+			h264extra.spss = append(h264extra.spss, append([]byte(nil), nalu...))
+			track.setResolution(codec.GetH264Resolution, nalu)
 		case codec.H264_NAL_PPS:
-			ppsid := codec.GetPPSIdWithStartCode(nalu)
-			for _, pps := range h264extra.ppss {
-				if ppsid == codec.GetPPSIdWithStartCode(pps) {
-					return true
-				}
+			if hasParameterSet(h264extra.ppss, nalu, codec.GetPPSIdWithStartCode) {
+				return true
 			}
-			tmp := make([]byte, len(nalu))
-			copy(tmp, nalu)
-			h264extra.ppss = append(h264extra.ppss, tmp)
+			h264extra.ppss = append(h264extra.ppss, append([]byte(nil), nalu...))
 		}
 		//aud/sps/pps/sei 为帧间隔
 		//通过first_slice_in_mb来判断，改nalu是否为一帧的开头
 		if track.lastSample.hasVcl && isH264NewAccessUnit(nalu) {
-			var currentOffset int64
-			if currentOffset, err = track.writer.Seek(0, io.SeekCurrent); err != nil {
+			if err = track.writeLastSample(); err != nil {
 				return false
 			}
-			entry := sampleEntry{
-				pts:                    track.lastSample.pts,
-				dts:                    track.lastSample.dts,
-				size:                   0,
-				isKeyFrame:             track.lastSample.isKey,
-				SampleDescriptionIndex: 1,
-				offset:                 uint64(currentOffset),
-			}
-			n := 0
-			if n, err = track.writer.Write(track.lastSample.cache); err != nil {
-				return false
-			}
-			entry.size = uint64(n)
-			track.addSampleEntry(entry)
-			track.lastSample.cache = track.lastSample.cache[:0]
-			track.lastSample.hasVcl = false
 		}
 		if codec.IsH264VCLNaluType(nalu_type) {
 			track.lastSample.pts = pts
@@ -364,7 +374,7 @@ func (track *mp4track) writeH264(h264 []byte, pts, dts uint64) (err error) {
 				track.lastSample.isKey = true
 			}
 		}
-		track.lastSample.cache = append(track.lastSample.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+		track.lastSample.cache = codec.AppendAVCC(track.lastSample.cache, nalu)
 		return true
 	})
 	return
@@ -380,15 +390,7 @@ func (track *mp4track) writeH265(h265 []byte, pts, dts uint64) (err error) {
 		switch nalu_type {
 		case codec.H265_NAL_SPS:
 			h265extra.hvccExtra.UpdateSPS(nalu)
-			if track.width == 0 || track.height == 0 {
-				width, height := codec.GetH265Resolution(nalu)
-				if track.width == 0 {
-					track.width = width
-				}
-				if track.height == 0 {
-					track.height = height
-				}
-			}
+			track.setResolution(codec.GetH265Resolution, nalu)
 		case codec.H265_NAL_PPS:
 			h265extra.hvccExtra.UpdatePPS(nalu)
 		case codec.H265_NAL_VPS:
@@ -396,26 +398,9 @@ func (track *mp4track) writeH265(h265 []byte, pts, dts uint64) (err error) {
 		}
 
 		if track.lastSample.hasVcl && isH265NewAccessUnit(nalu) {
-			var currentOffset int64
-			if currentOffset, err = track.writer.Seek(0, io.SeekCurrent); err != nil {
+			if err = track.writeLastSample(); err != nil {
 				return false
 			}
-			entry := sampleEntry{
-				pts:                    track.lastSample.pts,
-				dts:                    track.lastSample.dts,
-				size:                   0,
-				isKeyFrame:             track.lastSample.isKey,
-				SampleDescriptionIndex: 1,
-				offset:                 uint64(currentOffset),
-			}
-			n := 0
-			if n, err = track.writer.Write(track.lastSample.cache); err != nil {
-				return false
-			}
-			entry.size = uint64(n)
-			track.addSampleEntry(entry)
-			track.lastSample.cache = track.lastSample.cache[:0]
-			track.lastSample.hasVcl = false
 		}
 		if codec.IsH265VCLNaluType(nalu_type) {
 			track.lastSample.pts = pts
@@ -426,7 +411,7 @@ func (track *mp4track) writeH265(h265 []byte, pts, dts uint64) (err error) {
 				track.lastSample.isKey = true
 			}
 		}
-		track.lastSample.cache = append(track.lastSample.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+		track.lastSample.cache = codec.AppendAVCC(track.lastSample.cache, nalu)
 		return true
 	})
 	return
@@ -437,7 +422,7 @@ func (track *mp4track) writeAAC(aacframes []byte, pts, dts uint64) (err error) {
 	if !ok {
 		return errors.New("must init aacExtraData first")
 	}
-	if aacextra.asc == nil || len(aacextra.asc) <= 0 {
+	if len(aacextra.asc) == 0 {
 		asc, err := codec.ConvertADTSToASC(aacframes)
 		if err != nil {
 			return err
@@ -462,17 +447,32 @@ func (track *mp4track) writeAAC(aacframes []byte, pts, dts uint64) (err error) {
 		return
 	}
 	//某些情况下，aacframes 可能由多个aac帧组成需要分帧，否则quicktime 貌似播放有问题
+	// Only the first frame is at pts. Each of them has 1024 samples, so the others follow.
+	position := uint64(0)
 	codec.SplitAACFrame(aacframes, func(aac []byte) {
+		if err != nil {
+			return
+		}
+		header := 7
+		if aac[1]&0x01 == 0 {
+			header = 9 // there is a checksum
+		}
+		if len(aac) <= header {
+			return
+		}
+		later := uint64(0)
+		if track.sampleRate > 0 {
+			later = position * 1000 / uint64(track.sampleRate)
+		}
+		position += 1024
 		entry := sampleEntry{
-			pts:                    pts,
-			dts:                    dts,
-			size:                   0,
+			pts:                    pts + later,
+			dts:                    dts + later,
 			SampleDescriptionIndex: 1,
 			offset:                 uint64(currentOffset),
 		}
 		n := 0
-		n, err = track.writer.Write(aac[7:])
-		if err != nil {
+		if n, err = track.writer.Write(aac[header:]); err != nil {
 			return
 		}
 		currentOffset += int64(n)
@@ -496,7 +496,9 @@ func (track *mp4track) writeG711(g711 []byte, pts, dts uint64) (err error) {
 		offset:                 uint64(currentOffset),
 	}
 	n := 0
-	n, err = track.writer.Write(g711)
+	if n, err = track.writer.Write(g711); err != nil {
+		return err
+	}
 	entry.size = uint64(n)
 	track.addSampleEntry(entry)
 	return
@@ -504,11 +506,14 @@ func (track *mp4track) writeG711(g711 []byte, pts, dts uint64) (err error) {
 
 func (track *mp4track) writeMP3(mp3 []byte, pts, dts uint64) (err error) {
 	if track.sampleRate == 0 {
-		codec.SplitMp3Frames(mp3, func(head *codec.MP3FrameHead, frame []byte) {
+		err = codec.SplitMp3Frames(mp3, func(head *codec.MP3FrameHead, frame []byte) {
 			track.sampleRate = uint32(head.GetSampleRate())
 			track.chanelCount = uint8(head.GetChannelCount())
 			track.sampleBits = 16
 		})
+		if err != nil {
+			return err
+		}
 		if track.sampleRate > 24000 {
 			track.cid = MP4_CODEC_MP2
 		} else {
@@ -522,9 +527,8 @@ func (track *mp4track) writeOPUS(opus []byte, pts, dts uint64) (err error) {
 	if track.sampleRate == 0 {
 		opusPacket := codec.DecodeOpusPacket(opus)
 		track.sampleRate = 48000 // TODO: fixed?
+		track.chanelCount = 1
 		if opusPacket.Stereo != 0 {
-			track.chanelCount = 1
-		} else {
 			track.chanelCount = 2
 		}
 		track.sampleBits = 16 // TODO: fixed

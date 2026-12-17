@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"strconv"
 	"testing"
@@ -34,7 +33,7 @@ func TestCreateMp4Reader(t *testing.T) {
 			break
 		}
 		nn += 4
-		var isize uint64 = uint64(binary.BigEndian.Uint32(size))
+		var isize = uint64(binary.BigEndian.Uint32(size))
 		if isize == 1 {
 			size := make([]byte, 8)
 			_, err = io.ReadFull(f, size)
@@ -45,7 +44,9 @@ func TestCreateMp4Reader(t *testing.T) {
 			nn += 8
 		}
 		fmt.Printf("Read Box(%s) size:%d\n", boxtype, isize)
-		f.Seek(int64(isize)-nn, 1)
+		if _, err = f.Seek(int64(isize)-nn, 1); err != nil {
+			return
+		}
 	}
 }
 
@@ -66,7 +67,7 @@ func TestCreateMp4Muxer(t *testing.T) {
 	}
 	defer mp4file.Close()
 
-	buf, _ := ioutil.ReadAll(f)
+	buf, _ := io.ReadAll(f)
 	pts := uint64(0)
 	dts := uint64(0)
 	ii := [3]uint64{33, 33, 34}
@@ -99,10 +100,14 @@ func TestCreateMp4Muxer(t *testing.T) {
 				}
 				if len(cache) > 0 {
 					cache = append(cache, nalu...)
-					muxer.Write(tid, cache, pts, dts)
+					if err := muxer.Write(tid, cache, pts, dts); err != nil {
+						t.Fatal(err)
+					}
 					cache = cache[:0]
 				} else {
-					muxer.Write(tid, nalu, pts, dts)
+					if err := muxer.Write(tid, nalu, pts, dts); err != nil {
+						t.Fatal(err)
+					}
 				}
 				pts += ii[idx]
 				dts += ii[idx]
@@ -111,7 +116,9 @@ func TestCreateMp4Muxer(t *testing.T) {
 				return true
 			})
 			fmt.Printf("last dts %d\n", dts)
-			muxer.WriteTrailer()
+			if err := muxer.WriteTrailer(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
@@ -132,7 +139,7 @@ func TestMuxAAC(t *testing.T) {
 	}
 	defer mp4file.Close()
 
-	aac, _ := ioutil.ReadAll(f)
+	aac, _ := io.ReadAll(f)
 	var pts uint64 = 0
 	//var dts uint64 = 0
 	//var i int = 0
@@ -156,10 +163,14 @@ func TestMuxAAC(t *testing.T) {
 		// 	dts += 24
 		// 	i = 0
 		// }
-		muxer.Write(tid, aac, pts, pts)
+		if err := muxer.Write(tid, aac, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 		//fmt.Println(pts)
 	})
-	muxer.WriteTrailer()
+	if err := muxer.WriteTrailer(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMuxMp4(t *testing.T) {
@@ -196,18 +207,19 @@ func TestMuxMp4(t *testing.T) {
 	demuxer := mpeg2.NewTSDemuxer()
 	demuxer.OnFrame = func(cid mpeg2.TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
 
-		if cid == mpeg2.TS_STREAM_AAC {
+		switch cid {
+		case mpeg2.TS_STREAM_AAC:
 			err = muxer.Write(atid, frame, uint64(pts), uint64(dts))
 			if err != nil {
 				panic(err)
 			}
-		} else if cid == mpeg2.TS_STREAM_H264 {
+		case mpeg2.TS_STREAM_H264:
 			fmt.Println("pts,dts,len", pts, dts, len(frame))
 			err = muxer.Write(vtid, frame, uint64(pts), uint64(dts))
 			if err != nil {
 				panic(err)
 			}
-		} else {
+		default:
 			panic("unkwon cid " + strconv.Itoa(int(cid)))
 		}
 	}

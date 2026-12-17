@@ -8,6 +8,7 @@ func makeTrak(track *mp4track, movflag MP4_FLAG) []byte {
 	} else {
 		if len(track.samplelist) > 0 {
 			track.makeStblTable()
+			track.duration += track.lastDelta()
 			edts = makeEdtsBox(track)
 		}
 	}

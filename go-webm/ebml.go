@@ -1,6 +1,7 @@
 package webm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -133,23 +134,12 @@ func EncodeVINT(value uint64) []byte {
 
 // VINTSize returns the number of bytes needed to encode a value as VINT
 func VINTSize(value uint64) int {
-	// Calculate based on maximum value for each size
-	if value < (1<<7)-1 {
-		return 1
-	} else if value < (1<<14)-1 {
-		return 2
-	} else if value < (1<<21)-1 {
-		return 3
-	} else if value < (1<<28)-1 {
-		return 4
-	} else if value < (1<<35)-1 {
-		return 5
-	} else if value < (1<<42)-1 {
-		return 6
-	} else if value < (1<<49)-1 {
-		return 7
+	size := 1
+	// All ones means that the size isn't known, so that can't be used.
+	for size < 8 && value >= 1<<(7*uint(size))-1 {
+		size++
 	}
-	return 8
+	return size
 }
 
 // WriteElementID writes an EBML element ID
@@ -251,8 +241,8 @@ func ReadUint(r io.Reader, size int) (uint64, error) {
 	if size > 8 {
 		return 0, errors.New("uint size too large")
 	}
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := readSized(r, size)
+	if err != nil {
 		return 0, err
 	}
 	var value uint64
@@ -307,8 +297,8 @@ func ReadString(r io.Reader, size int) (string, error) {
 	if size == 0 {
 		return "", nil
 	}
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := readSized(r, size)
+	if err != nil {
 		return "", err
 	}
 	// Remove trailing null bytes
@@ -323,8 +313,8 @@ func ReadBinary(r io.Reader, size int) ([]byte, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := readSized(r, size)
+	if err != nil {
 		return nil, err
 	}
 	return buf, nil
@@ -436,4 +426,33 @@ func WriteElementUnknownSize(w io.Writer, id uint32) (int, error) {
 	}
 	n2, err := WriteUnknownSize(w, 8)
 	return n1 + n2, err
+}
+
+// maxElement is the largest element that is loaded into memory. It is far above any frame.
+const maxElement = 256 << 20
+
+var (
+	errElementSize = errors.New("webm: an element has an impossible size")
+	errLacing      = errors.New("webm: several frames in one block (lacing) are not supported")
+)
+
+// readSized reads size bytes. It doesn't make room for more than really is there: size
+// comes from the file, where it can be wrong.
+func readSized(r io.Reader, size int) ([]byte, error) {
+	if size < 0 || size > maxElement {
+		return nil, errElementSize
+	}
+	if size <= 1<<20 {
+		data := make([]byte, size)
+		_, err := io.ReadFull(r, data)
+		return data, err
+	}
+	var buffer bytes.Buffer
+	if _, err := io.CopyN(&buffer, r, int64(size)); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buffer.Bytes(), nil
 }

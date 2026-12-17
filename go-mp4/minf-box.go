@@ -11,17 +11,5 @@ func makeMinfBox(track *mp4track) []byte {
 	default:
 		panic("unsupport codec id")
 	}
-	dinfbox := makeDefaultDinfBox()
-	stblbox := makeStblBox(track)
-
-	minf := BasicBox{Type: [4]byte{'m', 'i', 'n', 'f'}}
-	minf.Size = 8 + uint64(len(mhdbox)+len(dinfbox)+len(stblbox))
-	offset, minfbox := minf.Encode()
-	copy(minfbox[offset:], mhdbox)
-	offset += len(mhdbox)
-	copy(minfbox[offset:], dinfbox)
-	offset += len(dinfbox)
-	copy(minfbox[offset:], stblbox)
-	offset += len(stblbox)
-	return minfbox
+	return makeContainer("minf", mhdbox, makeDefaultDinfBox(), makeStblBox(track))
 }

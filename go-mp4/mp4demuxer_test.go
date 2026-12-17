@@ -1,6 +1,7 @@
 package mp4
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +20,7 @@ func TestCreateMovDemuxer(t *testing.T) {
 	afile, _ := os.OpenFile("a.aac", os.O_CREATE|os.O_RDWR, 0666)
 	defer afile.Close()
 	demuxer := CreateMp4Demuxer(f)
-	if infos, err := demuxer.ReadHead(); err != nil && err != io.EOF {
+	if infos, err := demuxer.ReadHead(); err != nil && !errors.Is(err, io.EOF) {
 		fmt.Println(err)
 	} else {
 		fmt.Printf("%+v\n", infos)
@@ -33,10 +34,15 @@ func TestCreateMovDemuxer(t *testing.T) {
 			break
 		}
 		fmt.Printf("track:%d,cid:%+v,pts:%d dts:%d\n", pkg.TrackId, pkg.Cid, pkg.Pts, pkg.Dts)
-		if pkg.Cid == MP4_CODEC_H264 {
-			vfile.Write(pkg.Data)
-		} else if pkg.Cid == MP4_CODEC_AAC {
-			afile.Write(pkg.Data)
+		switch pkg.Cid {
+		case MP4_CODEC_H264:
+			if _, err := vfile.Write(pkg.Data); err != nil {
+				t.Fatal(err)
+			}
+		case MP4_CODEC_AAC:
+			if _, err := afile.Write(pkg.Data); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

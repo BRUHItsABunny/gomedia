@@ -2,7 +2,10 @@ package mp4
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
+
+	"github.com/BRUHItsABunny/gomedia/internal/bufseek"
 )
 
 type MP4_FLAG uint32
@@ -30,13 +33,13 @@ func (f MP4_FLAG) isDash() bool {
 type OnFragment func(duration uint32, firstPts, firstDts uint64)
 type Movmuxer struct {
 	writer         io.WriteSeeker
+	buffered       *bufseek.Writer // writer, for a file without fragments
 	nextTrackId    uint32
 	nextFragmentId uint32
 	mdatOffset     uint32
 	tracks         map[uint32]*mp4track
 	movFlag        MP4_FLAG
 	onNewFragment  OnFragment
-	fragDuration   uint32
 }
 
 type MuxerOption func(muxer *Movmuxer)
@@ -61,6 +64,13 @@ func CreateMp4Muxer(w io.WriteSeeker, options ...MuxerOption) (*Movmuxer, error)
 	}
 
 	if !muxer.movFlag.isFragment() && !muxer.movFlag.isDash() {
+		// Fragments have to be out when they are done. A whole file is of no use before its
+		// trailer, so it can have a buffer until then.
+		buffered, err := bufseek.NewWriter(w)
+		if err != nil {
+			return nil, err
+		}
+		muxer.writer, muxer.buffered = buffered, buffered
 		ftyp := NewFileTypeBox()
 		ftyp.Major_brand = mov_tag(isom)
 		ftyp.Minor_version = 0x200
@@ -70,7 +80,7 @@ func CreateMp4Muxer(w io.WriteSeeker, options ...MuxerOption) (*Movmuxer, error)
 		ftyp.Compatible_brands[2] = mov_tag(avc1)
 		ftyp.Compatible_brands[3] = mov_tag(mp41)
 		length, boxdata := ftyp.Encode()
-		_, err := muxer.writer.Write(boxdata[0:length])
+		_, err = muxer.writer.Write(boxdata[0:length])
 		if err != nil {
 			return nil, err
 		}
@@ -163,6 +173,9 @@ func (muxer *Movmuxer) addTrack(cid MP4_CODEC_TYPE, options ...TrackOption) uint
 
 func (muxer *Movmuxer) Write(track uint32, data []byte, pts uint64, dts uint64) error {
 	mp4track := muxer.tracks[track]
+	if mp4track == nil {
+		return errors.New("mp4: there is no such track")
+	}
 	err := mp4track.writeSample(data, pts, dts)
 	if err != nil {
 		return err
@@ -221,7 +234,10 @@ func (muxer *Movmuxer) WriteTrailer() (err error) {
 		if err = muxer.reWriteMdatSize(); err != nil {
 			return err
 		}
-		return muxer.writeMoov(muxer.writer)
+		if err = muxer.writeMoov(muxer.writer); err != nil {
+			return err
+		}
+		return muxer.buffered.Flush()
 	}
 	return
 }
@@ -243,39 +259,31 @@ func (muxer *Movmuxer) WriteInitSegment(w io.Writer) error {
 	return muxer.writeMoov(w)
 }
 
-func (muxer *Movmuxer) reWriteMdatSize() (err error) {
-	var currentOffset int64
-	if currentOffset, err = muxer.writer.Seek(0, io.SeekCurrent); err != nil {
+func (muxer *Movmuxer) reWriteMdatSize() error {
+	end, err := muxer.writer.Seek(0, io.SeekCurrent)
+	if err != nil {
 		return err
 	}
-	datalen := currentOffset - int64(muxer.mdatOffset)
-	if datalen > 0xFFFFFFFF {
-		mdat := BasicBox{Type: [4]byte{'m', 'd', 'a', 't'}}
-		mdat.Size = uint64(datalen + 8)
-		mdatBoxLen, mdatBox := mdat.Encode()
-		if _, err = muxer.writer.Seek(int64(muxer.mdatOffset)-8, io.SeekStart); err != nil {
-			return
-		}
-		if _, err = muxer.writer.Write(mdatBox[0:mdatBoxLen]); err != nil {
-			return
-		}
-		if _, err = muxer.writer.Seek(currentOffset, io.SeekStart); err != nil {
-			return
-		}
+	at := int64(muxer.mdatOffset)
+	size := end - at
+	header := make([]byte, 4)
+	if size > 0xFFFFFFFF {
+		// The longer header takes the place of the empty box that is before this one.
+		mdat := BasicBox{Type: [4]byte{'m', 'd', 'a', 't'}, Size: uint64(size + 8)}
+		length, box := mdat.Encode()
+		header = box[:length]
+		at -= 8
 	} else {
-		if _, err = muxer.writer.Seek(int64(muxer.mdatOffset), io.SeekStart); err != nil {
-			return
-		}
-		tmpdata := make([]byte, 4)
-		binary.BigEndian.PutUint32(tmpdata, uint32(datalen))
-		if _, err = muxer.writer.Write(tmpdata); err != nil {
-			return
-		}
-		if _, err = muxer.writer.Seek(currentOffset, io.SeekStart); err != nil {
-			return
-		}
+		binary.BigEndian.PutUint32(header, uint32(size))
 	}
-	return
+	if _, err = muxer.writer.Seek(at, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err = muxer.writer.Write(header); err != nil {
+		return err
+	}
+	_, err = muxer.writer.Seek(end, io.SeekStart)
+	return err
 }
 
 func (muxer *Movmuxer) writeMoov(w io.Writer) (err error) {
@@ -285,13 +293,14 @@ func (muxer *Movmuxer) writeMoov(w io.Writer) (err error) {
 		mvhd = makeMvhdBox(muxer.nextTrackId, 0)
 		mvex = makeMvex(muxer)
 	} else {
-		maxdurtaion := uint32(0)
+		scheduleTracks(muxer.tracks)
+		longest := uint32(0)
 		for _, track := range muxer.tracks {
-			if maxdurtaion < track.duration {
-				maxdurtaion = track.duration
+			if end := uint32(track.showing.delay + track.showing.length); end > longest {
+				longest = end
 			}
 		}
-		mvhd = makeMvhdBox(muxer.nextTrackId, maxdurtaion)
+		mvhd = makeMvhdBox(muxer.nextTrackId, longest)
 	}
 	moovsize := len(mvhd) + len(mvex)
 	traks := make([][]byte, len(muxer.tracks))
@@ -343,16 +352,25 @@ func (muxer *Movmuxer) FlushFragment() (err error) {
 	return muxer.flushFragment()
 }
 
+// writeSegmentIndex writes what DASH wants before a fragment of the given size.
+func (muxer *Movmuxer) writeSegmentIndex(size uint32) error {
+	if _, err := muxer.writer.Write(makeStypBox(mov_tag(msdh), 0, []uint32{mov_tag(msdh), mov_tag(msix)})); err != nil {
+		return err
+	}
+	for i := uint32(1); i < muxer.nextTrackId; i++ {
+		after := 52 * (muxer.nextTrackId - 1 - i) // the indexes of the other tracks
+		if _, err := muxer.writer.Write(makeSidxBox(muxer.tracks[i], after, size+after)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (muxer *Movmuxer) flushFragment() (err error) {
 
-	if muxer.movFlag.isFragment() {
-		if muxer.nextFragmentId == 1 { //first fragment ,write moov
-			ftypBox := makeFtypBox(mov_tag(iso5), 0x200, []uint32{mov_tag(iso5), mov_tag(iso6), mov_tag(mp41)})
-			_, err := muxer.writer.Write(ftypBox)
-			if err != nil {
-				return err
-			}
-			muxer.writeMoov(muxer.writer)
+	if muxer.movFlag.isFragment() && muxer.nextFragmentId == 1 {
+		if err = muxer.WriteInitSegment(muxer.writer); err != nil {
+			return err
 		}
 	}
 
@@ -408,18 +426,8 @@ func (muxer *Movmuxer) flushFragment() (err error) {
 	_, mdatBox := mdat.Encode()
 
 	if muxer.movFlag.isDash() {
-		stypBox := makeStypBox(mov_tag(msdh), 0, []uint32{mov_tag(msdh), mov_tag(msix)})
-		_, err := muxer.writer.Write(stypBox)
-		if err != nil {
+		if err = muxer.writeSegmentIndex(uint32(mdatlen) + uint32(len(moofBox))); err != nil {
 			return err
-		}
-
-		for i := uint32(1); i < muxer.nextTrackId; i++ {
-			sidx := makeSidxBox(muxer.tracks[i], 52*(muxer.nextTrackId-1-i), uint32(mdatlen)+uint32(len(moofBox))+52*(muxer.nextTrackId-i-1))
-			_, err := muxer.writer.Write(sidx)
-			if err != nil {
-				return err
-			}
 		}
 	}
 

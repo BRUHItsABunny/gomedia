@@ -3,8 +3,11 @@ package webm
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
+
+	"github.com/BRUHItsABunny/gomedia/internal/bufseek"
 )
 
 // Track represents a track in the muxer
@@ -36,33 +39,23 @@ type Track struct {
 	// Opus specific
 	CodecDelay  uint64
 	SeekPreRoll uint64
-	// Internal
-	lastTimestamp int64
 }
 
 // Cluster holds cluster data during muxing
 type cluster struct {
-	timestamp    int64
-	data         bytes.Buffer
-	simpleBlocks []simpleBlockEntry
-}
-
-type simpleBlockEntry struct {
-	trackNumber uint64
-	timestamp   int16
-	keyframe    bool
-	data        []byte
+	timestamp int64
+	data      bytes.Buffer
 }
 
 // Muxer is a WebM muxer
 type Muxer struct {
 	writer io.WriteSeeker
+	spare  []byte // the memory of the last cluster
 
 	tracks          []*Track
 	nextTrackNumber uint64
 
 	timestampScale uint64
-	duration       float64
 
 	// Current cluster state
 	currentCluster     *cluster
@@ -77,7 +70,6 @@ type Muxer struct {
 	segmentOffset  int64
 	segmentSizePos int64
 	durationPos    int64
-	cuesPos        int64
 
 	// State
 	headerWritten  bool
@@ -110,6 +102,9 @@ func WithMaxClusterDuration(durationMs int64) MuxerOption {
 
 // CreateWebMMuxer creates a new WebM muxer
 func CreateWebMMuxer(w io.WriteSeeker, options ...MuxerOption) *Muxer {
+	if buffered, err := bufseek.NewWriter(w); err == nil {
+		w = buffered
+	}
 	m := &Muxer{
 		writer:             w,
 		nextTrackNumber:    1,
@@ -263,6 +258,25 @@ func (m *Muxer) WriteHeader() error {
 }
 
 // writeEBMLHeader writes the EBML header
+// writeElement writes an element with its content.
+func (m *Muxer) writeElement(id uint32, content []byte) error {
+	if _, err := WriteElement(m.writer, id, uint64(len(content))); err != nil {
+		return err
+	}
+	_, err := m.writer.Write(content)
+	return err
+}
+
+// encodeUint returns a number the way it is after the id of its element: size and value.
+func encodeUint(value uint64) []byte {
+	size := UintSize(value)
+	data := EncodeVINT(uint64(size))
+	for i := size - 1; i >= 0; i-- {
+		data = append(data, byte(value>>(8*uint(i))))
+	}
+	return data
+}
+
 func (m *Muxer) writeEBMLHeader() error {
 	var buf bytes.Buffer
 
@@ -303,15 +317,15 @@ func (m *Muxer) writeEBMLHeader() error {
 	buf.WriteByte(8)
 
 	// Write EBML header element
-	WriteElement(m.writer, IDEBMLHeader, uint64(buf.Len()))
-	_, err := m.writer.Write(buf.Bytes())
-	return err
+	return m.writeElement(IDEBMLHeader, buf.Bytes())
 }
 
 // writeSegmentStart writes the Segment element with unknown size
 func (m *Muxer) writeSegmentStart() error {
 	m.segmentSizePos, _ = m.writer.Seek(0, io.SeekCurrent)
-	WriteElementUnknownSize(m.writer, IDSegment)
+	if _, err := WriteElementUnknownSize(m.writer, IDSegment); err != nil {
+		return err
+	}
 	m.segmentOffset, _ = m.writer.Seek(0, io.SeekCurrent)
 	return nil
 }
@@ -361,9 +375,7 @@ func (m *Muxer) writeInfo() error {
 	durationSizeVINT := VINTSize(8)
 	m.durationPos = currentPos + int64(infoHeaderSize) + int64(durationElementOffset) + int64(durationIDSize) + int64(durationSizeVINT)
 
-	WriteElement(m.writer, IDInfo, uint64(buf.Len()))
-	_, err := m.writer.Write(buf.Bytes())
-	return err
+	return m.writeElement(IDInfo, buf.Bytes())
 }
 
 // writeTracks writes the Tracks element
@@ -372,13 +384,12 @@ func (m *Muxer) writeTracks() error {
 
 	for _, track := range m.tracks {
 		trackEntry := m.buildTrackEntry(track)
-		WriteElement(&tracksBuf, IDTrackEntry, uint64(len(trackEntry)))
+		tracksBuf.Write(EncodeElementID(IDTrackEntry))
+		tracksBuf.Write(EncodeVINT(uint64(len(trackEntry))))
 		tracksBuf.Write(trackEntry)
 	}
 
-	WriteElement(m.writer, IDTracks, uint64(tracksBuf.Len()))
-	_, err := m.writer.Write(tracksBuf.Bytes())
-	return err
+	return m.writeElement(IDTracks, tracksBuf.Bytes())
 }
 
 // buildTrackEntry builds a TrackEntry element
@@ -387,13 +398,11 @@ func (m *Muxer) buildTrackEntry(track *Track) []byte {
 
 	// TrackNumber
 	buf.Write(EncodeElementID(IDTrackNumber))
-	buf.Write(EncodeVINT(uint64(UintSize(track.TrackNumber))))
-	WriteUint(&buf, track.TrackNumber)
+	buf.Write(encodeUint(track.TrackNumber))
 
 	// TrackUID
 	buf.Write(EncodeElementID(IDTrackUID))
-	buf.Write(EncodeVINT(uint64(UintSize(track.TrackUID))))
-	WriteUint(&buf, track.TrackUID)
+	buf.Write(encodeUint(track.TrackUID))
 
 	// TrackType
 	buf.Write(EncodeElementID(IDTrackType))
@@ -421,24 +430,23 @@ func (m *Muxer) buildTrackEntry(track *Track) []byte {
 	// CodecDelay (for Opus)
 	if track.CodecDelay > 0 {
 		buf.Write(EncodeElementID(IDCodecDelay))
-		buf.Write(EncodeVINT(uint64(UintSize(track.CodecDelay))))
-		WriteUint(&buf, track.CodecDelay)
+		buf.Write(encodeUint(track.CodecDelay))
 	}
 
 	// SeekPreRoll (for Opus)
 	if track.SeekPreRoll > 0 {
 		buf.Write(EncodeElementID(IDSeekPreRoll))
-		buf.Write(EncodeVINT(uint64(UintSize(track.SeekPreRoll))))
-		WriteUint(&buf, track.SeekPreRoll)
+		buf.Write(encodeUint(track.SeekPreRoll))
 	}
 
 	// Video or Audio specific elements
-	if track.TrackType == TrackTypeVideo {
+	switch track.TrackType {
+	case TrackTypeVideo:
 		video := m.buildVideoElement(track)
 		buf.Write(EncodeElementID(IDVideo))
 		buf.Write(EncodeVINT(uint64(len(video))))
 		buf.Write(video)
-	} else if track.TrackType == TrackTypeAudio {
+	case TrackTypeAudio:
 		audio := m.buildAudioElement(track)
 		buf.Write(EncodeElementID(IDAudio))
 		buf.Write(EncodeVINT(uint64(len(audio))))
@@ -454,13 +462,11 @@ func (m *Muxer) buildVideoElement(track *Track) []byte {
 
 	// PixelWidth
 	buf.Write(EncodeElementID(IDPixelWidth))
-	buf.Write(EncodeVINT(uint64(UintSize(track.PixelWidth))))
-	WriteUint(&buf, track.PixelWidth)
+	buf.Write(encodeUint(track.PixelWidth))
 
 	// PixelHeight
 	buf.Write(EncodeElementID(IDPixelHeight))
-	buf.Write(EncodeVINT(uint64(UintSize(track.PixelHeight))))
-	WriteUint(&buf, track.PixelHeight)
+	buf.Write(encodeUint(track.PixelHeight))
 
 	// Colour element (if any color metadata is set)
 	colourData := m.buildColourElement(track)
@@ -480,68 +486,57 @@ func (m *Muxer) buildColourElement(track *Track) []byte {
 	// Only write elements that are set (non-zero)
 	if track.MatrixCoefficients > 0 {
 		buf.Write(EncodeElementID(IDMatrixCoefficients))
-		buf.Write(EncodeVINT(uint64(UintSize(track.MatrixCoefficients))))
-		WriteUint(&buf, track.MatrixCoefficients)
+		buf.Write(encodeUint(track.MatrixCoefficients))
 	}
 
 	if track.BitsPerChannel > 0 {
 		buf.Write(EncodeElementID(IDBitsPerChannel))
-		buf.Write(EncodeVINT(uint64(UintSize(track.BitsPerChannel))))
-		WriteUint(&buf, track.BitsPerChannel)
+		buf.Write(encodeUint(track.BitsPerChannel))
 	}
 
 	if track.ChromaSubsamplingHorz > 0 {
 		buf.Write(EncodeElementID(IDChromaSubsamplingHorz))
-		buf.Write(EncodeVINT(uint64(UintSize(track.ChromaSubsamplingHorz))))
-		WriteUint(&buf, track.ChromaSubsamplingHorz)
+		buf.Write(encodeUint(track.ChromaSubsamplingHorz))
 	}
 
 	if track.ChromaSubsamplingVert > 0 {
 		buf.Write(EncodeElementID(IDChromaSubsamplingVert))
-		buf.Write(EncodeVINT(uint64(UintSize(track.ChromaSubsamplingVert))))
-		WriteUint(&buf, track.ChromaSubsamplingVert)
+		buf.Write(encodeUint(track.ChromaSubsamplingVert))
 	}
 
 	if track.CbSubsamplingHorz > 0 {
 		buf.Write(EncodeElementID(IDCbSubsamplingHorz))
-		buf.Write(EncodeVINT(uint64(UintSize(track.CbSubsamplingHorz))))
-		WriteUint(&buf, track.CbSubsamplingHorz)
+		buf.Write(encodeUint(track.CbSubsamplingHorz))
 	}
 
 	if track.CbSubsamplingVert > 0 {
 		buf.Write(EncodeElementID(IDCbSubsamplingVert))
-		buf.Write(EncodeVINT(uint64(UintSize(track.CbSubsamplingVert))))
-		WriteUint(&buf, track.CbSubsamplingVert)
+		buf.Write(encodeUint(track.CbSubsamplingVert))
 	}
 
 	if track.ChromaSitingHorz > 0 {
 		buf.Write(EncodeElementID(IDChromaSitingHorz))
-		buf.Write(EncodeVINT(uint64(UintSize(track.ChromaSitingHorz))))
-		WriteUint(&buf, track.ChromaSitingHorz)
+		buf.Write(encodeUint(track.ChromaSitingHorz))
 	}
 
 	if track.ChromaSitingVert > 0 {
 		buf.Write(EncodeElementID(IDChromaSitingVert))
-		buf.Write(EncodeVINT(uint64(UintSize(track.ChromaSitingVert))))
-		WriteUint(&buf, track.ChromaSitingVert)
+		buf.Write(encodeUint(track.ChromaSitingVert))
 	}
 
 	if track.ColourRange > 0 {
 		buf.Write(EncodeElementID(IDRange))
-		buf.Write(EncodeVINT(uint64(UintSize(track.ColourRange))))
-		WriteUint(&buf, track.ColourRange)
+		buf.Write(encodeUint(track.ColourRange))
 	}
 
 	if track.TransferCharacteristics > 0 {
 		buf.Write(EncodeElementID(IDTransferCharacteristics))
-		buf.Write(EncodeVINT(uint64(UintSize(track.TransferCharacteristics))))
-		WriteUint(&buf, track.TransferCharacteristics)
+		buf.Write(encodeUint(track.TransferCharacteristics))
 	}
 
 	if track.Primaries > 0 {
 		buf.Write(EncodeElementID(IDPrimaries))
-		buf.Write(EncodeVINT(uint64(UintSize(track.Primaries))))
-		WriteUint(&buf, track.Primaries)
+		buf.Write(encodeUint(track.Primaries))
 	}
 
 	return buf.Bytes()
@@ -560,14 +555,12 @@ func (m *Muxer) buildAudioElement(track *Track) []byte {
 
 	// Channels
 	buf.Write(EncodeElementID(IDChannels))
-	buf.Write(EncodeVINT(uint64(UintSize(track.Channels))))
-	WriteUint(&buf, track.Channels)
+	buf.Write(encodeUint(track.Channels))
 
 	// BitDepth (if set)
 	if track.BitDepth > 0 {
 		buf.Write(EncodeElementID(IDBitDepth))
-		buf.Write(EncodeVINT(uint64(UintSize(track.BitDepth))))
-		WriteUint(&buf, track.BitDepth)
+		buf.Write(encodeUint(track.BitDepth))
 	}
 
 	return buf.Bytes()
@@ -579,6 +572,10 @@ func (m *Muxer) WritePacket(trackNumber uint64, data []byte, timestampNs int64, 
 		if err := m.WriteHeader(); err != nil {
 			return err
 		}
+	}
+
+	if m.findTrack(trackNumber) == nil {
+		return errors.New("webm: there is no such track")
 	}
 
 	// Convert nanoseconds to timestamp units
@@ -593,6 +590,7 @@ func (m *Muxer) WritePacket(trackNumber uint64, data []byte, timestampNs int64, 
 	needNewCluster := m.currentCluster == nil ||
 		(keyframe && m.findTrack(trackNumber).TrackType == TrackTypeVideo) ||
 		timestamp-m.clusterTimestamp >= m.maxClusterDuration ||
+		timestamp-m.clusterTimestamp > math.MaxInt16 || timestamp-m.clusterTimestamp < math.MinInt16 ||
 		m.currentCluster.data.Len() >= m.maxClusterSize
 
 	if needNewCluster {
@@ -617,13 +615,19 @@ func (m *Muxer) WritePacket(trackNumber uint64, data []byte, timestampNs int64, 
 	// Calculate relative timestamp
 	relTimestamp := int16(timestamp - m.clusterTimestamp)
 
-	// Build SimpleBlock
-	simpleBlock := m.buildSimpleBlock(trackNumber, relTimestamp, keyframe, data)
-
-	// Write to cluster buffer
-	m.currentCluster.data.Write(EncodeElementID(IDSimpleBlock))
-	m.currentCluster.data.Write(EncodeVINT(uint64(len(simpleBlock))))
-	m.currentCluster.data.Write(simpleBlock)
+	// The block goes straight into the cluster: its size, the track, the time and the flags,
+	// and then the frame.
+	number := EncodeVINT(trackNumber)
+	buffer := &m.currentCluster.data
+	buffer.Write(EncodeElementID(IDSimpleBlock))
+	buffer.Write(EncodeVINT(uint64(len(number) + 3 + len(data))))
+	buffer.Write(number)
+	var flags byte
+	if keyframe {
+		flags |= BlockFlagKeyframe
+	}
+	buffer.Write([]byte{byte(uint16(relTimestamp) >> 8), byte(relTimestamp), flags})
+	buffer.Write(data)
 
 	return nil
 }
@@ -640,9 +644,8 @@ func (m *Muxer) findTrack(trackNumber uint64) *Track {
 
 // startNewCluster starts a new cluster
 func (m *Muxer) startNewCluster(timestamp int64) {
-	m.currentCluster = &cluster{
-		timestamp: timestamp,
-	}
+	m.currentCluster = &cluster{timestamp: timestamp}
+	m.currentCluster.data = *bytes.NewBuffer(m.spare[:0]) // what the one before needed is about right
 	m.clusterTimestamp = timestamp
 
 	// Write Timestamp element to cluster buffer
@@ -664,40 +667,15 @@ func (m *Muxer) flushCluster() error {
 	}
 
 	// Write Cluster element
-	WriteElement(m.writer, IDCluster, uint64(m.currentCluster.data.Len()))
-	_, err := m.writer.Write(m.currentCluster.data.Bytes())
-	if err != nil {
+	if _, err := WriteElement(m.writer, IDCluster, uint64(m.currentCluster.data.Len())); err != nil {
 		return err
 	}
-
+	m.spare = m.currentCluster.data.Bytes()
+	if _, err := m.writer.Write(m.spare); err != nil {
+		return err
+	}
 	m.currentCluster = nil
 	return nil
-}
-
-// buildSimpleBlock builds a SimpleBlock
-func (m *Muxer) buildSimpleBlock(trackNumber uint64, timestamp int16, keyframe bool, data []byte) []byte {
-	var buf bytes.Buffer
-
-	// Track number (VINT)
-	buf.Write(EncodeVINT(trackNumber))
-
-	// Timestamp (signed 16-bit big-endian)
-	tsBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(tsBytes, uint16(timestamp))
-	buf.Write(tsBytes)
-
-	// Flags
-	var flags byte = 0
-	if keyframe {
-		flags |= BlockFlagKeyframe
-	}
-	// No lacing
-	buf.WriteByte(flags)
-
-	// Frame data
-	buf.Write(data)
-
-	return buf.Bytes()
 }
 
 // WriteTrailer writes the trailer and finalizes the file
@@ -724,6 +702,9 @@ func (m *Muxer) WriteTrailer() error {
 		return err
 	}
 
+	if buffered, ok := m.writer.(*bufseek.Writer); ok {
+		return buffered.Flush()
+	}
 	return nil
 }
 
@@ -774,17 +755,14 @@ func (m *Muxer) writeCues() error {
 
 		// CueTime
 		cuePointBuf.Write(EncodeElementID(IDCueTime))
-		cuePointBuf.Write(EncodeVINT(uint64(UintSize(cp.time))))
-		WriteUint(&cuePointBuf, cp.time)
+		cuePointBuf.Write(encodeUint(cp.time))
 
 		// CueTrackPositions
 		var ctpBuf bytes.Buffer
 		ctpBuf.Write(EncodeElementID(IDCueTrack))
-		ctpBuf.Write(EncodeVINT(uint64(UintSize(cp.track))))
-		WriteUint(&ctpBuf, cp.track)
+		ctpBuf.Write(encodeUint(cp.track))
 		ctpBuf.Write(EncodeElementID(IDCueClusterPosition))
-		ctpBuf.Write(EncodeVINT(uint64(UintSize(cp.clusterPosition))))
-		WriteUint(&ctpBuf, cp.clusterPosition)
+		ctpBuf.Write(encodeUint(cp.clusterPosition))
 
 		cuePointBuf.Write(EncodeElementID(IDCueTrackPositions))
 		cuePointBuf.Write(EncodeVINT(uint64(ctpBuf.Len())))
@@ -796,9 +774,7 @@ func (m *Muxer) writeCues() error {
 		cuesBuf.Write(cuePointBuf.Bytes())
 	}
 
-	WriteElement(m.writer, IDCues, uint64(cuesBuf.Len()))
-	_, err := m.writer.Write(cuesBuf.Bytes())
-	return err
+	return m.writeElement(IDCues, cuesBuf.Bytes())
 }
 
 // fixupDuration fixes up the duration in the Info element

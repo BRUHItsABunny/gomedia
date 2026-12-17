@@ -1,3 +1,7 @@
+//go:build live
+
+// These tests connect to a server on the internet. They only run with -tags live.
+
 package rtmp
 
 import (

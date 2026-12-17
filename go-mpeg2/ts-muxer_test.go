@@ -2,6 +2,7 @@ package mpeg2
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 
@@ -278,7 +279,9 @@ func TestContinuityCounter(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		pts := uint64(i * 33) // ~30fps
 		dts := pts
-		muxer.Write(pid, testIDRFrame, pts, dts)
+		if err := muxer.Write(pid, testIDRFrame, pts, dts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Extract CC values from video packets (PID 0x100)
@@ -320,7 +323,9 @@ func TestPCRCalculation(t *testing.T) {
 	}
 
 	// Write a frame at 1000ms
-	muxer.Write(pid, testIDRFrame, 1000, 1000)
+	if err := muxer.Write(pid, testIDRFrame, 1000, 1000); err != nil {
+		t.Fatal(err)
+	}
 
 	// Find packets with PCR (adaptation field with PCR_flag)
 	for _, pkt := range packets {
@@ -399,9 +404,13 @@ func TestMuxDemuxRoundTrip(t *testing.T) {
 	framePTS := []uint64{0, 33, 66, 100, 133}
 	for _, pts := range framePTS {
 		if pts == 0 {
-			muxer.Write(pid, testIDRFrame, pts, pts)
+			if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+				t.Fatal(err)
+			}
 		} else {
-			muxer.Write(pid, testPFrame, pts, pts)
+			if err := muxer.Write(pid, testPFrame, pts, pts); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -419,7 +428,7 @@ func TestMuxDemuxRoundTrip(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -448,26 +457,33 @@ func TestMultiStreamMuxDemux(t *testing.T) {
 		audioPTS := uint64(i * 23) // ~44.1kHz AAC
 
 		if i == 0 {
-			muxer.Write(videoPID, testIDRFrame, videoPTS, videoPTS)
+			if err := muxer.Write(videoPID, testIDRFrame, videoPTS, videoPTS); err != nil {
+				t.Fatal(err)
+			}
 		} else {
-			muxer.Write(videoPID, testPFrame, videoPTS, videoPTS)
+			if err := muxer.Write(videoPID, testPFrame, videoPTS, videoPTS); err != nil {
+				t.Fatal(err)
+			}
 		}
-		muxer.Write(audioPID, testAACFrame, audioPTS, audioPTS)
+		if err := muxer.Write(audioPID, testAACFrame, audioPTS, audioPTS); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Demux
 	demuxer := NewTSDemuxer()
 	var videoFrames, audioFrames int
 	demuxer.OnFrame = func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
-		if cid == TS_STREAM_H264 {
+		switch cid {
+		case TS_STREAM_H264:
 			videoFrames++
-		} else if cid == TS_STREAM_AAC {
+		case TS_STREAM_AAC:
 			audioFrames++
 		}
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -500,7 +516,9 @@ func TestPATInterval(t *testing.T) {
 	// Write frames over 500ms (should trigger multiple PAT writes at 100ms intervals)
 	for i := 0; i < 15; i++ { // 15 frames at 33ms = ~495ms
 		pts := uint64(i * 33)
-		muxer.Write(pid, testIDRFrame, pts, pts)
+		if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// With 100ms interval and ~500ms of content, expect ~5 PAT packets
@@ -526,9 +544,15 @@ func TestPacketSize(t *testing.T) {
 	}
 
 	// Write various frame sizes
-	muxer.Write(pid, testIDRFrame, 0, 0)
-	muxer.Write(pid, testPFrame, 33, 33)
-	muxer.Write(pid, testIDRFrame, 66, 66)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := muxer.Write(pid, testPFrame, 33, 33); err != nil {
+		t.Fatal(err)
+	}
+	if err := muxer.Write(pid, testIDRFrame, 66, 66); err != nil {
+		t.Fatal(err)
+	}
 
 	if invalidPackets > 0 {
 		t.Errorf("%d packets with invalid size", invalidPackets)
@@ -569,7 +593,9 @@ func TestIDRFrameRandomAccessIndicator(t *testing.T) {
 	}
 
 	// Write IDR frame
-	muxer.Write(pid, testIDRFrame, 0, 0)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	if !raiFound {
 		t.Error("random_access_indicator not set for IDR frame")
@@ -587,7 +613,9 @@ func TestAUDInsertion(t *testing.T) {
 	}
 
 	// Write frame without AUD (testIDRFrame doesn't have AUD)
-	muxer.Write(pid, testIDRFrame, 0, 0)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Demux and check if AUD was inserted
 	demuxer := NewTSDemuxer()
@@ -598,7 +626,9 @@ func TestAUDInsertion(t *testing.T) {
 		// The muxer adds it, demuxer removes it
 	}
 
-	demuxer.Input(bytes.NewReader(tsData.Bytes()))
+	if err := demuxer.Input(bytes.NewReader(tsData.Bytes())); err != nil {
+		t.Fatal(err)
+	}
 
 	if !frameReceived {
 		t.Error("no frame received after mux-demux")
@@ -811,13 +841,17 @@ func TestDiscontinuityIndicator(t *testing.T) {
 	}
 
 	// Write first frame
-	muxer.Write(pid, testIDRFrame, 0, 0)
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Signal discontinuity
 	muxer.SetDiscontinuity()
 
 	// Write second frame - should have discontinuity indicator
-	muxer.Write(pid, testIDRFrame, 5000, 5000) // Jump in time
+	if err := muxer.Write(pid, testIDRFrame, 5000, 5000); err != nil { // Jump in time
+		t.Fatal(err)
+	}
 
 	if !discontinuityFound {
 		t.Error("discontinuity_indicator not set after SetDiscontinuity()")
@@ -838,8 +872,12 @@ func TestTimestampRebasing(t *testing.T) {
 	muxer.RebaseTimestamps(10000)
 
 	// Write frame at PTS=0 (should become 10000 after rebasing)
-	muxer.Write(pid, testIDRFrame, 0, 0)
-	muxer.Write(pid, testIDRFrame, 100, 100) // Should become 10100
+	if err := muxer.Write(pid, testIDRFrame, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := muxer.Write(pid, testIDRFrame, 100, 100); err != nil { // Should become 10100
+		t.Fatal(err)
+	}
 
 	// Demux and check timestamps
 	demuxer := NewTSDemuxer()
@@ -849,7 +887,7 @@ func TestTimestampRebasing(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -879,7 +917,9 @@ func TestMergeWithDiscontinuity(t *testing.T) {
 	// First segment: 0-100ms
 	for i := 0; i < 3; i++ {
 		pts := uint64(i * 33)
-		muxer.Write(pid, testIDRFrame, pts, pts)
+		if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Signal discontinuity before second segment
@@ -889,7 +929,9 @@ func TestMergeWithDiscontinuity(t *testing.T) {
 	muxer.RebaseTimestamps(99)
 	for i := 0; i < 3; i++ {
 		pts := uint64(i * 33)
-		muxer.Write(pid, testIDRFrame, pts, pts)
+		if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Demux and verify
@@ -902,7 +944,7 @@ func TestMergeWithDiscontinuity(t *testing.T) {
 	}
 
 	err := demuxer.Input(bytes.NewReader(tsData.Bytes()))
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("demux error: %v", err)
 	}
 
@@ -950,7 +992,9 @@ func TestPCRInterval(t *testing.T) {
 	// With 40ms PCR interval, we should get multiple PCR packets
 	for i := 0; i < 6; i++ {
 		pts := uint64(i * 33)
-		muxer.Write(pid, testIDRFrame, pts, pts)
+		if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Should have at least 4 PCR packets (one every ~40ms over 200ms)
@@ -970,7 +1014,9 @@ func BenchmarkMux(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		pts := uint64(i * 33)
-		muxer.Write(pid, testIDRFrame, pts, pts)
+		if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -988,9 +1034,13 @@ func BenchmarkMuxDemux(b *testing.B) {
 	for i := 0; i < 100; i++ {
 		pts := uint64(i * 33)
 		if i%30 == 0 {
-			muxer.Write(pid, testIDRFrame, pts, pts)
+			if err := muxer.Write(pid, testIDRFrame, pts, pts); err != nil {
+				b.Fatal(err)
+			}
 		} else {
-			muxer.Write(pid, testPFrame, pts, pts)
+			if err := muxer.Write(pid, testPFrame, pts, pts); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 
@@ -1000,6 +1050,8 @@ func BenchmarkMuxDemux(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		demuxer := NewTSDemuxer()
 		demuxer.OnFrame = func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {}
-		demuxer.Input(bytes.NewReader(tsBytes))
+		if err := demuxer.Input(bytes.NewReader(tsBytes)); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -60,64 +60,36 @@ func (crs *concatReadSeeker) findReader(absPos int64) int {
 }
 
 func (crs *concatReadSeeker) Read(p []byte) (int, error) {
-	if crs.pos >= crs.total {
-		return 0, io.EOF
-	}
-
-	totalRead := 0
-	for totalRead < len(p) && crs.pos < crs.total {
-		if crs.current >= len(crs.readers) {
-			break
-		}
-
-		// How many bytes remain in the current reader
-		localPos := crs.pos - crs.offsets[crs.current]
-		remaining := crs.sizes[crs.current] - localPos
-
-		if remaining <= 0 {
+	total := 0
+	for total < len(p) && crs.pos < crs.total && crs.current < len(crs.readers) {
+		left := crs.sizes[crs.current] - (crs.pos - crs.offsets[crs.current])
+		if left <= 0 {
 			crs.current++
-			if crs.current >= len(crs.readers) {
-				break
-			}
-			// Seek the next reader to its beginning
-			if _, err := crs.readers[crs.current].Seek(0, io.SeekStart); err != nil {
-				return totalRead, err
+			if crs.current < len(crs.readers) {
+				if _, err := crs.readers[crs.current].Seek(0, io.SeekStart); err != nil {
+					return total, err
+				}
 			}
 			continue
 		}
-
-		// Read up to the end of this reader or the remaining buffer
-		toRead := len(p) - totalRead
-		if int64(toRead) > remaining {
-			toRead = int(remaining)
+		part := p[total:]
+		if int64(len(part)) > left {
+			part = part[:left]
 		}
-
-		n, err := crs.readers[crs.current].Read(p[totalRead : totalRead+toRead])
-		totalRead += n
+		n, err := crs.readers[crs.current].Read(part)
+		total += n
 		crs.pos += int64(n)
-
-		if err != nil {
-			if err == io.EOF {
-				crs.current++
-				if crs.current < len(crs.readers) {
-					if _, seekErr := crs.readers[crs.current].Seek(0, io.SeekStart); seekErr != nil {
-						return totalRead, seekErr
-					}
-					continue
-				}
-				if crs.pos >= crs.total {
-					return totalRead, io.EOF
-				}
-				continue
-			}
-			return totalRead, err
+		if errors.Is(err, io.EOF) && int64(n) < left {
+			return total, io.ErrUnexpectedEOF // it is shorter than it was
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return total, err
 		}
 	}
-
-	if totalRead == 0 && crs.pos >= crs.total {
+	if total == 0 && len(p) > 0 {
 		return 0, io.EOF
 	}
-	return totalRead, nil
+	return total, nil
 }
 
 func (crs *concatReadSeeker) Seek(offset int64, whence int) (int64, error) {
@@ -203,6 +175,7 @@ func addTrackFromInfo(muxer *Movmuxer, info TrackInfo) uint32 {
 		WithAudioChannelCount(info.ChannelCount),
 		WithAudioSampleRate(info.SampleRate),
 		WithAudioSampleBits(uint8(info.SampleSize)),
+		WithExtraData(info.ExtraData),
 	)
 }
 
@@ -246,7 +219,7 @@ func ConcatM4S(w io.WriteSeeker, init io.ReadSeeker, segments []io.ReadSeeker, o
 	for {
 		pkt, err := demuxer.ReadPacket()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return err
@@ -274,6 +247,7 @@ type demuxerState struct {
 	demuxer *MovDemuxer
 	infos   []TrackInfo
 	pending *AVPacket
+	tracks  map[int]uint32 // from its own track to that in the output
 }
 
 // MergeM4S merges multiple independent m4s streams (e.g., separate audio and
@@ -287,115 +261,72 @@ func MergeM4S(w io.WriteSeeker, streams []M4SStream, options ...MuxOption) error
 		return errors.New("no streams provided")
 	}
 
-	// Set up a demuxer for each stream
 	states := make([]demuxerState, len(streams))
 	for i, stream := range streams {
-		readers := make([]io.ReadSeeker, 0, 1+len(stream.Segments))
-		readers = append(readers, stream.Init)
-		readers = append(readers, stream.Segments...)
-
-		concat, err := newConcatReadSeeker(readers)
-		if err != nil {
-			return err
-		}
-
-		states[i].demuxer = CreateMp4Demuxer(concat)
-		states[i].infos, err = states[i].demuxer.ReadHead()
-		if err != nil {
+		if err := states[i].open(stream); err != nil {
 			return err
 		}
 	}
-
-	// Create output muxer
 	muxer, err := createMuxerFromConfig(w, cfg)
 	if err != nil {
 		return err
 	}
-
-	// Map (stream index, demuxer track ID) → muxer track ID
-	type trackKey struct {
-		streamIdx int
-		trackId   int
-	}
-	trackMap := make(map[trackKey]uint32)
-
-	for i, state := range states {
-		for _, info := range state.infos {
-			muxTrackId := addTrackFromInfo(muxer, info)
-			trackMap[trackKey{i, info.TrackId}] = muxTrackId
-		}
-	}
-
-	// Pre-read one packet from each demuxer and find the global origin
-	// (minimum first DTS across all streams) for normalization.
-	// Using a single origin preserves the time relationship between streams.
-	exhausted := make([]bool, len(states))
-	var globalOrigin uint64
-	globalOriginSet := false
-
 	for i := range states {
-		pkt, err := states[i].demuxer.ReadPacket()
-		if err != nil {
-			if err == io.EOF {
-				exhausted[i] = true
-				continue
-			}
+		states[i].tracks = make(map[int]uint32)
+		for _, info := range states[i].infos {
+			states[i].tracks[info.TrackId] = addTrackFromInfo(muxer, info)
+		}
+		if err = states[i].next(); err != nil {
 			return err
 		}
-		states[i].pending = pkt
-		if !globalOriginSet || pkt.Dts < globalOrigin {
-			globalOrigin = pkt.Dts
-			globalOriginSet = true
-		}
 	}
 
-	// Merge loop: pick the stream with the smallest pending DTS
-	for {
-		bestIdx := -1
-		var bestDts uint64
-
-		for i := range states {
-			if exhausted[i] || states[i].pending == nil {
-				continue
-			}
-			normalizedDts := states[i].pending.Dts - globalOrigin
-			if bestIdx == -1 || normalizedDts < bestDts {
-				bestIdx = i
-				bestDts = normalizedDts
-			}
-		}
-
-		if bestIdx == -1 {
-			break // all demuxers exhausted
-		}
-
-		pkt := states[bestIdx].pending
-		key := trackKey{bestIdx, pkt.TrackId}
-		muxTrackId, ok := trackMap[key]
-		if !ok {
-			goto readNext
-		}
-
-		{
-			normalizedPts := pkt.Pts - globalOrigin
-			normalizedDts := pkt.Dts - globalOrigin
-			if err := muxer.Write(muxTrackId, pkt.Data, normalizedPts, normalizedDts); err != nil {
+	// All streams start from the same moment, the earliest one, so that they stay in sync.
+	first := earliest(states)
+	if first == nil {
+		return muxer.WriteTrailer()
+	}
+	origin := first.pending.Dts
+	for state := first; state != nil; state = earliest(states) {
+		packet := state.pending
+		if track, ok := state.tracks[packet.TrackId]; ok {
+			if err = muxer.Write(track, packet.Data, packet.Pts-origin, packet.Dts-origin); err != nil {
 				return err
 			}
 		}
-
-	readNext:
-		nextPkt, err := states[bestIdx].demuxer.ReadPacket()
-		if err != nil {
-			if err == io.EOF {
-				exhausted[bestIdx] = true
-				states[bestIdx].pending = nil
-				continue
-			}
+		if err = state.next(); err != nil {
 			return err
 		}
-		states[bestIdx].pending = nextPkt
 	}
-
 	return muxer.WriteTrailer()
+}
+
+func (state *demuxerState) open(stream M4SStream) error {
+	concat, err := newConcatReadSeeker(append([]io.ReadSeeker{stream.Init}, stream.Segments...))
+	if err != nil {
+		return err
+	}
+	state.demuxer = CreateMp4Demuxer(concat)
+	state.infos, err = state.demuxer.ReadHead()
+	return err
+}
+
+// next reads the next packet into pending, which is nil after the last one.
+func (state *demuxerState) next() (err error) {
+	state.pending, err = state.demuxer.ReadPacket()
+	if errors.Is(err, io.EOF) {
+		state.pending, err = nil, nil
+	}
+	return err
+}
+
+// earliest returns the stream whose packet comes first, or nil when all are done.
+func earliest(states []demuxerState) *demuxerState {
+	var first *demuxerState
+	for i := range states {
+		if states[i].pending != nil && (first == nil || states[i].pending.Dts < first.pending.Dts) {
+			first = &states[i]
+		}
+	}
+	return first
 }

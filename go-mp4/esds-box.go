@@ -78,11 +78,12 @@ func makeDecoderConfigDescriptor(cid MP4_CODEC_TYPE, vosData []byte) []byte {
 	}
 	dcd := makeBaseDescriptor(0x04, 13+decoder_specific_info_len)
 	dcd[5] = getBojecttypeWithCodecId(cid)
-	if cid == MP4_CODEC_H264 || cid == MP4_CODEC_H265 {
+	switch cid {
+	case MP4_CODEC_H264, MP4_CODEC_H265:
 		dcd[6] = 0x11
-	} else if cid == MP4_CODEC_G711A || cid == MP4_CODEC_G711U || cid == MP4_CODEC_AAC {
+	case MP4_CODEC_G711A, MP4_CODEC_G711U, MP4_CODEC_AAC:
 		dcd[6] = 0x15
-	} else {
+	default:
 		dcd[6] = (0x38 << 2) | 1
 	}
 	dcd[7] = 0

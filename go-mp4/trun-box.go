@@ -98,6 +98,15 @@ func (trun *TrackRunBox) Decode(r io.Reader, size uint32, dataOffset uint32) (of
 		trun.FirstSampleFlags = binary.BigEndian.Uint32(buf[n:])
 		n += 4
 	}
+	entrySize := 0
+	for _, flag := range []uint32{uint32(TR_FLAG_DATA_SAMPLE_DURATION), uint32(TR_FLAG_DATA_SAMPLE_SIZE), uint32(TR_FLAG_DATA_SAMPLE_FLAGS), uint32(TR_FLAG_DATA_SAMPLE_COMPOSITION_TIME)} {
+		if trunFlags&flag > 0 {
+			entrySize += 4
+		}
+	}
+	if uint64(trun.SampleCount)*uint64(entrySize) > uint64(len(buf)-n) || trun.SampleCount > maxSamples {
+		return 0, errDamaged
+	}
 	trun.EntryList = new(movtrun)
 	trun.EntryList.entrys = make([]trunEntry, trun.SampleCount)
 	for i := 0; i < int(trun.SampleCount); i++ {
@@ -172,7 +181,7 @@ func decodeTrunBox(demuxer *MovDemuxer, size uint32) (err error) {
 	dataOffset := trun.Dataoffset
 	nextDts := demuxer.currentTrack.startDts
 	delta := 0
-	var cts int64 = 0
+	var cts int64
 
 	// First pass: find minimum CTS to apply implicit composition offset
 	// correction (per ISO 14496-12, when trun v1 has negative CTS and no

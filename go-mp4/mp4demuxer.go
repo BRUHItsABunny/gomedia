@@ -4,8 +4,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 
 	"github.com/BRUHItsABunny/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/internal/bufseek"
 )
 
 type AVPacket struct {
@@ -51,6 +53,8 @@ type TrackInfo struct {
 	Timescale    uint32
 	StartDts     uint64
 	EndDts       uint64
+	// ExtraData describes an Opus track, in the form that WithExtraData takes.
+	ExtraData []byte
 }
 
 type Mp4Info struct {
@@ -65,6 +69,8 @@ type Mp4Info struct {
 
 type MovDemuxer struct {
 	reader        io.ReadSeeker
+	fileSize      int64
+	headerSize    int64    // of the box that is being read
 	mdatOffset    []uint64 //一个mp4文件可能存在多个mdatbox
 	tracks        []*mp4track
 	readSampleIdx []uint32
@@ -78,6 +84,11 @@ type MovDemuxer struct {
 	moofOffset   int64
 	dataOffset   uint32
 
+	// ReuseBuffer makes ReadPacket use the same memory for every packet, which is faster. The
+	// data of a packet is then only valid until the next call.
+	ReuseBuffer bool
+	sample      []byte
+
 	OnRawSample func(cid MP4_CODEC_TYPE, sample []byte, subSample *SubSample) error
 }
 
@@ -88,191 +99,63 @@ type MovDemuxer struct {
 
 func CreateMp4Demuxer(r io.ReadSeeker) *MovDemuxer {
 	return &MovDemuxer{
-		reader: r,
+		reader: bufseek.NewReader(r),
 	}
 }
 
-func (demuxer *MovDemuxer) ReadHead() ([]TrackInfo, error) {
-	infos := make([]TrackInfo, 0, 2)
-	var err error
+// ReadHead reads everything in the file except for the media.
+func (demuxer *MovDemuxer) ReadHead() (infos []TrackInfo, err error) {
+	defer catch(&err)
+	infos = make([]TrackInfo, 0, 2)
+	begin, err := demuxer.reader.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	if demuxer.fileSize, err = demuxer.reader.Seek(0, io.SeekEnd); err != nil {
+		return nil, err
+	}
+	if _, err = demuxer.reader.Seek(begin, io.SeekStart); err != nil {
+		return nil, err
+	}
+	var basebox BasicBox
+	var headerSize int
 	for {
-		fullbox := FullBox{}
-		basebox := BasicBox{}
-		_, err = basebox.Decode(demuxer.reader)
+		basebox, headerSize, err = demuxer.nextBox()
 		if err != nil {
 			break
 		}
-		if basebox.Size < BasicBoxLen {
-			err = errors.New("mp4 Parser error")
+		demuxer.headerSize = int64(headerSize)
+		var leave func() error
+		if leave, err = demuxer.enter(string(basebox.Type[:]), int64(basebox.Size)-int64(headerSize)); err != nil {
 			break
 		}
-		switch mov_tag(basebox.Type) {
-		case mov_tag([4]byte{'f', 't', 'y', 'p'}):
-			err = decodeFtypBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'f', 'r', 'e', 'e'}):
-			err = decodeFreeBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'m', 'd', 'a', 't'}):
-			var currentOffset int64
-			if currentOffset, err = demuxer.reader.Seek(0, io.SeekCurrent); err != nil {
-				break
-			}
-			demuxer.mdatOffset = append(demuxer.mdatOffset, uint64(currentOffset))
-			_, err = demuxer.reader.Seek(int64(basebox.Size)-BasicBoxLen, io.SeekCurrent)
-		case mov_tag([4]byte{'m', 'o', 'o', 'v'}):
-			var currentOffset int64
-			if currentOffset, err = demuxer.reader.Seek(0, io.SeekCurrent); err != nil {
-				break
-			}
-			offset := int64(0)
-			if offset, err = demuxer.reader.Seek(0, io.SeekEnd); err != nil {
-				break
-			}
-			if offset-currentOffset < int64(basebox.Size)-BasicBoxLen {
-				err = errors.New("incomplete mp4 file")
-				break
-			}
-			_, err = demuxer.reader.Seek(currentOffset, io.SeekStart)
-		case mov_tag([4]byte{'m', 'v', 'h', 'd'}):
-			err = decodeMvhd(demuxer)
-		case mov_tag([4]byte{'p', 's', 's', 'h'}):
-			err = decodePsshBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'t', 'r', 'a', 'k'}):
-			track := &mp4track{}
-			demuxer.tracks = append(demuxer.tracks, track)
-		case mov_tag([4]byte{'t', 'k', 'h', 'd'}):
-			err = decodeTkhdBox(demuxer)
-		case mov_tag([4]byte{'m', 'd', 'h', 'd'}):
-			err = decodeMdhdBox(demuxer)
-		case mov_tag([4]byte{'h', 'd', 'l', 'r'}):
-			err = decodeHdlrBox(demuxer, basebox.Size)
-		case mov_tag([4]byte{'m', 'd', 'i', 'a'}):
-		case mov_tag([4]byte{'m', 'i', 'n', 'f'}):
-		case mov_tag([4]byte{'v', 'm', 'h', 'd'}):
-			err = decodeVmhdBox(demuxer)
-		case mov_tag([4]byte{'s', 'm', 'h', 'd'}):
-			err = decodeSmhdBox(demuxer)
-		case mov_tag([4]byte{'h', 'm', 'h', 'd'}):
-			_, err = fullbox.Decode(demuxer.reader)
-		case mov_tag([4]byte{'n', 'm', 'h', 'd'}):
-			_, err = fullbox.Decode(demuxer.reader)
-		case mov_tag([4]byte{'s', 't', 'b', 'l'}):
-			demuxer.tracks[len(demuxer.tracks)-1].stbltable = new(movstbl)
-		case mov_tag([4]byte{'s', 't', 's', 'd'}):
-			err = decodeStsdBox(demuxer)
-		case mov_tag([4]byte{'s', 't', 't', 's'}):
-			err = decodeSttsBox(demuxer)
-		case mov_tag([4]byte{'c', 't', 't', 's'}):
-			err = decodeCttsBox(demuxer)
-		case mov_tag([4]byte{'s', 't', 's', 'c'}):
-			err = decodeStscBox(demuxer)
-		case mov_tag([4]byte{'s', 't', 's', 'z'}):
-			err = decodeStszBox(demuxer)
-		case mov_tag([4]byte{'s', 't', 'c', 'o'}):
-			err = decodeStcoBox(demuxer)
-		case mov_tag([4]byte{'c', 'o', '6', '4'}):
-			err = decodeCo64Box(demuxer)
-		case mov_tag([4]byte{'s', 't', 's', 's'}):
-			err = decodeStssBox(demuxer)
-		case mov_tag([4]byte{'e', 'n', 'c', 'v'}):
-			err = decodeVisualSampleEntry(demuxer)
-		case mov_tag([4]byte{'s', 'i', 'n', 'f'}):
-		case mov_tag([4]byte{'f', 'r', 'm', 'a'}):
-			err = decodeFrmaBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'s', 'c', 'h', 'i'}):
-		case mov_tag([4]byte{'t', 'e', 'n', 'c'}):
-			err = decodeTencBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'a', 'v', 'c', '1'}):
-			demuxer.tracks[len(demuxer.tracks)-1].cid = MP4_CODEC_H264
-			demuxer.tracks[len(demuxer.tracks)-1].extra = new(h264ExtraData)
-			err = decodeVisualSampleEntry(demuxer)
-		case mov_tag([4]byte{'h', 'v', 'c', '1'}), mov_tag([4]byte{'h', 'e', 'v', '1'}):
-			demuxer.tracks[len(demuxer.tracks)-1].cid = MP4_CODEC_H265
-			demuxer.tracks[len(demuxer.tracks)-1].extra = newh265ExtraData()
-			err = decodeVisualSampleEntry(demuxer)
-		case mov_tag([4]byte{'e', 'n', 'c', 'a'}):
-			err = decodeAudioSampleEntry(demuxer)
-		case mov_tag([4]byte{'m', 'p', '4', 'a'}):
-			demuxer.tracks[len(demuxer.tracks)-1].cid = MP4_CODEC_AAC
-			demuxer.tracks[len(demuxer.tracks)-1].extra = new(aacExtraData)
-			err = decodeAudioSampleEntry(demuxer)
-		case mov_tag([4]byte{'u', 'l', 'a', 'w'}):
-			demuxer.tracks[len(demuxer.tracks)-1].cid = MP4_CODEC_G711U
-			err = decodeAudioSampleEntry(demuxer)
-		case mov_tag([4]byte{'a', 'l', 'a', 'w'}):
-			demuxer.tracks[len(demuxer.tracks)-1].cid = MP4_CODEC_G711A
-			err = decodeAudioSampleEntry(demuxer)
-		case mov_tag([4]byte{'o', 'p', 'u', 's'}):
-			demuxer.tracks[len(demuxer.tracks)-1].cid = MP4_CODEC_OPUS
-		case mov_tag([4]byte{'a', 'v', 'c', 'C'}):
-			err = decodeAvccBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'h', 'v', 'c', 'C'}):
-			err = decodeHvccBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'e', 's', 'd', 's'}):
-			err = decodeEsdsBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'e', 'd', 't', 's'}):
-		case mov_tag([4]byte{'e', 'l', 's', 't'}):
-			err = decodeElstBox(demuxer)
-		case mov_tag([4]byte{'m', 'v', 'e', 'x'}):
-			demuxer.isFragement = true
-		case mov_tag([4]byte{'m', 'o', 'o', 'f'}):
-			if demuxer.moofOffset, err = demuxer.reader.Seek(0, io.SeekCurrent); err != nil {
-				break
-			}
-			demuxer.moofOffset -= 8
-			demuxer.dataOffset = uint32(basebox.Size) + 8
-		case mov_tag([4]byte{'m', 'f', 'h', 'd'}):
-			err = decodeMfhdBox(demuxer)
-		case mov_tag([4]byte{'t', 'r', 'a', 'f'}):
-		case mov_tag([4]byte{'t', 'f', 'h', 'd'}):
-			err = decodeTfhdBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'t', 'f', 'd', 't'}):
-			err = decodeTfdtBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'t', 'r', 'u', 'n'}):
-			err = decodeTrunBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'s', 'e', 'n', 'c'}):
-			err = decodeSencBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'s', 'a', 'i', 'z'}):
-			err = decodeSaizBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'s', 'a', 'i', 'o'}):
-			err = decodeSaioBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'u', 'u', 'i', 'd'}):
-			_, err = demuxer.reader.Seek(int64(basebox.Size)-BasicBoxLen-16, io.SeekCurrent)
-		case mov_tag([4]byte{'s', 'g', 'p', 'd'}):
-			err = decodeSgpdBox(demuxer, uint32(basebox.Size))
-		case mov_tag([4]byte{'w', 'a', 'v', 'e'}):
-			err = decodeWaveBox(demuxer)
-		default:
-			_, err = demuxer.reader.Seek(int64(basebox.Size)-BasicBoxLen, io.SeekCurrent)
+		decode, known := boxDecoders[string(basebox.Type[:])]
+		if known {
+			err = decode(demuxer, basebox.Size)
+		} else {
+			_, err = demuxer.reader.Seek(int64(basebox.Size)-int64(headerSize), io.SeekCurrent)
+		}
+		if leaveErr := leave(); err == nil {
+			err = leaveErr
+		} else if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			err = errDamaged // the box ended too early, not the file
 		}
 		if err != nil {
 			break
 		}
 	}
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	if !demuxer.isFragement {
+		if err = demuxer.checkTables(); err != nil {
+			return nil, err
+		}
 		demuxer.buildSampleList()
 	}
 	demuxer.readSampleIdx = make([]uint32, len(demuxer.tracks))
 	for _, track := range demuxer.tracks {
-		info := TrackInfo{}
-		info.Cid = track.cid
-		info.Duration = track.duration
-		info.ChannelCount = track.chanelCount
-		info.SampleRate = track.sampleRate
-		info.SampleCount = uint32(len(track.samplelist))
-		info.SampleSize = uint16(track.sampleBits)
-		info.TrackId = int(track.trackId)
-		info.Width = track.width
-		info.Height = track.height
-		info.Timescale = track.timescale
-		if len(track.samplelist) > 0 {
-			tsc := uint64(track.timescale)
-			info.StartDts = (track.samplelist[0].dts*1000 + tsc/2) / tsc
-			info.EndDts = (track.samplelist[len(track.samplelist)-1].dts*1000 + tsc/2) / tsc
-		}
-		infos = append(infos, info)
+		infos = append(infos, track.info())
 	}
 	return infos, nil
 }
@@ -281,115 +164,172 @@ func (demuxer *MovDemuxer) GetMp4Info() Mp4Info {
 	return demuxer.mp4Info
 }
 
-// /return error == io.EOF, means read mp4 file completed
-func (demuxer *MovDemuxer) ReadPacket() (*AVPacket, error) {
-	for {
-		maxdts := int64(-1)
-		minTsSample := sampleEntry{dts: uint64(maxdts)}
-		var (
-			subSample  *SubSample = nil
-			whichTrack *mp4track  = nil
-		)
-		whichTracki := 0
-		for i, track := range demuxer.tracks {
-			idx := demuxer.readSampleIdx[i]
-			if int(idx) == len(track.samplelist) {
-				continue
-			}
-			if whichTrack == nil {
-				minTsSample = track.samplelist[idx]
-				whichTrack = track
-				whichTracki = i
-			} else {
-				dts1 := minTsSample.dts * uint64(demuxer.mp4Info.Timescale) / uint64(whichTrack.timescale)
-				dts2 := track.samplelist[idx].dts * uint64(demuxer.mp4Info.Timescale) / uint64(track.timescale)
-				if dts1 > dts2 {
-					minTsSample = track.samplelist[idx]
-					whichTrack = track
-					whichTracki = i
-				}
-			}
-			if int(idx) < len(track.subSamples) {
-				subSample = new(SubSample)
-				subSample.Number = idx
-				if len(track.subSamples[idx].iv) > 0 {
-					copy(subSample.IV[:], track.subSamples[idx].iv)
-				} else {
-					copy(subSample.IV[:], track.defaultConstantIV)
-				}
-				if track.lastSeig != nil {
-					copy(subSample.KID[:], track.lastSeig.KID[:])
-					subSample.CryptByteBlock = track.lastSeig.CryptByteBlock
-					subSample.SkipByteBlock = track.lastSeig.SkipByteBlock
-				} else {
-					copy(subSample.KID[:], track.defaultKID[:])
-					subSample.CryptByteBlock = track.defaultCryptByteBlock
-					subSample.SkipByteBlock = track.defaultSkipByteBlock
-				}
-				subSample.PsshBoxes = append(subSample.PsshBoxes, demuxer.pssh...)
-				if len(track.subSamples[idx].subSamples) > 0 {
-					subSample.Patterns = make([]SubSamplePattern, len(track.subSamples[idx].subSamples))
-					for ei, e := range track.subSamples[idx].subSamples {
-						subSample.Patterns[ei].BytesClear = e.bytesOfClearData
-						subSample.Patterns[ei].BytesProtected = e.bytesOfProtectedData
-					}
-				}
-			}
+// nextBox reads the header of a box, and returns how long that is.
+func (demuxer *MovDemuxer) nextBox() (box BasicBox, headerSize int, err error) {
+	if headerSize, err = box.Decode(demuxer.reader); err != nil {
+		return box, headerSize, err
+	}
+	if box.Size == 0 {
+		// The last box goes on until the end of the file.
+		at, err := demuxer.reader.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return box, headerSize, err
 		}
+		box.Size = uint64(demuxer.fileSize-at) + uint64(headerSize)
+	}
+	if box.Size < BasicBoxLen || box.Size > 1<<62 {
+		return box, headerSize, errors.New("mp4 Parser error")
+	}
+	return box, headerSize, nil
+}
 
-		if minTsSample.dts == uint64(maxdts) {
+func (track *mp4track) info() TrackInfo {
+	info := TrackInfo{}
+	info.Cid = track.cid
+	info.Duration = track.duration
+	info.ChannelCount = track.chanelCount
+	info.SampleRate = track.sampleRate
+	info.SampleCount = uint32(len(track.samplelist))
+	info.SampleSize = uint16(track.sampleBits)
+	info.TrackId = int(track.trackId)
+	info.Width = track.width
+	info.Height = track.height
+	info.Timescale = track.timescale
+	if len(track.samplelist) > 0 {
+		tsc := uint64(track.timescale)
+		info.StartDts = (track.samplelist[0].dts*1000 + tsc/2) / tsc
+		info.EndDts = (track.samplelist[len(track.samplelist)-1].dts*1000 + tsc/2) / tsc
+	}
+	info.ExtraData = track.extraData
+	return info
+}
+
+// ReadPacket returns the sample that has to be decoded next, or io.EOF after the last one.
+func (demuxer *MovDemuxer) ReadPacket() (packet *AVPacket, err error) {
+	defer catch(&err)
+	for {
+		number := demuxer.nextTrack()
+		if number < 0 {
 			return nil, io.EOF
 		}
-		if _, err := demuxer.reader.Seek(int64(minTsSample.offset), io.SeekStart); err != nil {
+		track := demuxer.tracks[number]
+		index := demuxer.readSampleIdx[number]
+		entry := track.samplelist[index]
+		sample, err := demuxer.readSample(entry)
+		if err != nil {
 			return nil, err
 		}
-		sample := make([]byte, minTsSample.size)
-		if _, err := io.ReadFull(demuxer.reader, sample); err != nil {
-			return nil, err
-		}
-		demuxer.readSampleIdx[whichTracki]++
-		ts := uint64(whichTrack.timescale)
-		avpkg := &AVPacket{
-			Cid:     whichTrack.cid,
-			TrackId: int(whichTrack.trackId),
-			Pts:     (minTsSample.pts*1000 + ts/2) / ts,
-			Dts:     (minTsSample.dts*1000 + ts/2) / ts,
-		}
+		demuxer.readSampleIdx[number]++
 		if demuxer.OnRawSample != nil {
-			err := demuxer.OnRawSample(whichTrack.cid, sample, subSample)
-			if err != nil {
+			if err = demuxer.OnRawSample(track.cid, sample, demuxer.subSample(track, index)); err != nil {
 				return nil, err
 			}
 		}
-		if whichTrack.cid == MP4_CODEC_H264 {
-			extra, ok := whichTrack.extra.(*h264ExtraData)
-			if !ok {
-				panic("must init aacExtraData first")
-			}
-			avpkg.Data = demuxer.processH264(sample, extra)
-		} else if whichTrack.cid == MP4_CODEC_H265 {
-			extra, ok := whichTrack.extra.(*h265ExtraData)
-			if !ok {
-				panic("must init aacExtraData first")
-			}
-			avpkg.Data = demuxer.processH265(sample, extra)
-		} else if whichTrack.cid == MP4_CODEC_AAC {
-			aacExtra, ok := whichTrack.extra.(*aacExtraData)
-			if !ok {
-				panic("must init aacExtraData first")
-			}
-			adts, err := codec.ConvertASCToADTS(aacExtra.asc, len(sample)+7)
-			if err != nil {
-				return nil, err
-			}
-			avpkg.Data = append(adts.Encode(), sample...)
-		} else {
-			avpkg.Data = sample
+		data, err := demuxer.unpack(track, sample)
+		if err != nil {
+			return nil, err
 		}
-		if len(avpkg.Data) > 0 {
-			return avpkg, nil
+		if len(data) == 0 {
+			continue // parameter sets, which go with the next picture
+		}
+		ts := uint64(track.timescale)
+		return &AVPacket{
+			Cid:     track.cid,
+			TrackId: int(track.trackId),
+			Data:    data,
+			Pts:     (entry.pts*1000 + ts/2) / ts,
+			Dts:     (entry.dts*1000 + ts/2) / ts,
+		}, nil
+	}
+}
+
+// nextTrack returns the track whose next sample is the earliest, or -1 at the end.
+func (demuxer *MovDemuxer) nextTrack() int {
+	first := -1
+	var earliest float64
+	for i, track := range demuxer.tracks {
+		index := int(demuxer.readSampleIdx[i])
+		if index >= len(track.samplelist) {
+			continue
+		}
+		if time := float64(track.samplelist[index].dts) / float64(track.timescale); first < 0 || time < earliest {
+			first, earliest = i, time
 		}
 	}
+	return first
+}
+
+func (demuxer *MovDemuxer) readSample(entry sampleEntry) ([]byte, error) {
+	if entry.size > uint64(demuxer.fileSize) {
+		return nil, errDamaged
+	}
+	if _, err := demuxer.reader.Seek(int64(entry.offset), io.SeekStart); err != nil {
+		return nil, err
+	}
+	sample := demuxer.sample
+	if size := int(entry.size); demuxer.ReuseBuffer && size <= cap(sample) {
+		sample = sample[:size]
+	} else {
+		sample = make([]byte, size)
+		demuxer.sample = sample
+	}
+	_, err := io.ReadFull(demuxer.reader, sample)
+	return sample, err
+}
+
+// unpack turns a sample into what a decoder takes: with start codes, or an ADTS header.
+func (demuxer *MovDemuxer) unpack(track *mp4track, sample []byte) ([]byte, error) {
+	switch extra := track.extra.(type) {
+	case *h264ExtraData:
+		return demuxer.processH264(sample, extra), nil
+	case *h265ExtraData:
+		return demuxer.processH265(sample, extra), nil
+	case *aacExtraData:
+		if track.cid != MP4_CODEC_AAC {
+			return sample, nil // MP3 has the same description
+		}
+		adts, err := codec.ConvertASCToADTS(extra.asc, len(sample)+7)
+		if err != nil {
+			return nil, err
+		}
+		header := adts.Encode()
+		data := make([]byte, len(header)+len(sample))
+		copy(data[copy(data, header):], sample)
+		return data, nil
+	}
+	switch track.cid {
+	case MP4_CODEC_H264, MP4_CODEC_H265, MP4_CODEC_AAC:
+		return nil, errDamaged // these can't be used without their description
+	}
+	return sample, nil
+}
+
+// subSample returns how a sample is encrypted, or nil when it isn't.
+func (demuxer *MovDemuxer) subSample(track *mp4track, index uint32) *SubSample {
+	if int(index) >= len(track.subSamples) {
+		return nil
+	}
+	entry := track.subSamples[index]
+	result := &SubSample{Number: index}
+	if len(entry.iv) > 0 {
+		copy(result.IV[:], entry.iv)
+	} else {
+		copy(result.IV[:], track.defaultConstantIV)
+	}
+	if track.lastSeig != nil {
+		copy(result.KID[:], track.lastSeig.KID[:])
+		result.CryptByteBlock = track.lastSeig.CryptByteBlock
+		result.SkipByteBlock = track.lastSeig.SkipByteBlock
+	} else {
+		copy(result.KID[:], track.defaultKID[:])
+		result.CryptByteBlock = track.defaultCryptByteBlock
+		result.SkipByteBlock = track.defaultSkipByteBlock
+	}
+	result.PsshBoxes = append(result.PsshBoxes, demuxer.pssh...)
+	for _, part := range entry.subSamples {
+		result.Patterns = append(result.Patterns, SubSamplePattern{BytesClear: part.bytesOfClearData, BytesProtected: part.bytesOfProtectedData})
+	}
+	return result
 }
 
 func (demuxer *MovDemuxer) GetSyncTable(trackId uint32) ([]SyncSample, error) {
@@ -436,74 +376,106 @@ func (demuxer *MovDemuxer) SeekTime(dts uint64) error {
 	return nil
 }
 
-func (demuxer *MovDemuxer) buildSampleList() {
+// checkTables makes sure that the tables can be for this file.
+func (demuxer *MovDemuxer) checkTables() error {
 	for _, track := range demuxer.tracks {
 		stbl := track.stbltable
-		chunks := make([]movchunk, stbl.stco.entryCount)
-		iterator := 0
-		for i := 0; i < int(stbl.stco.entryCount); i++ {
-			chunks[i].chunknum = uint32(i + 1)
-			chunks[i].chunkoffset = stbl.stco.chunkOffsetlist[i]
-			for iterator+1 < int(stbl.stsc.entryCount) && stbl.stsc.entrys[iterator+1].firstChunk <= chunks[i].chunknum {
-				iterator++
-			}
-			chunks[i].samplenum = stbl.stsc.entrys[iterator].samplesPerChunk
+		if stbl == nil || stbl.stsz == nil || stbl.stco == nil || stbl.stsc == nil || stbl.stts == nil || track.timescale == 0 {
+			return errDamaged
 		}
-		track.samplelist = make([]sampleEntry, stbl.stsz.sampleCount)
-		for i := range track.samplelist {
-			if stbl.stsz.sampleSize == 0 {
-				track.samplelist[i].size = uint64(stbl.stsz.entrySizelist[i])
-			} else {
-				track.samplelist[i].size = uint64(stbl.stsz.sampleSize)
-			}
+		if stbl.stsz.sampleCount > maxSamples || (stbl.stsz.sampleSize != 0 && int64(stbl.stsz.sampleCount) > demuxer.fileSize) {
+			return errDamaged
 		}
-		iterator = 0
-		for i := range chunks {
-			for j := 0; j < int(chunks[i].samplenum); j++ {
-				if iterator >= len(track.samplelist) {
-					break
-				}
-				if j == 0 {
-					track.samplelist[iterator].offset = chunks[i].chunkoffset
-				} else {
-					track.samplelist[iterator].offset = track.samplelist[iterator-1].offset + track.samplelist[iterator-1].size
-				}
-				iterator++
-			}
+		if stbl.stsc.entryCount == 0 && stbl.stco.entryCount > 0 {
+			return errDamaged
 		}
-		iterator = 0
-		track.samplelist[iterator].dts = 0
-		if track.elst != nil {
-			for _, entry := range track.elst.entrys {
-				if entry.mediaTime == -1 {
-					track.samplelist[iterator].dts = entry.segmentDuration
-				}
-			}
-		}
-		iterator++
-		for i := range stbl.stts.entrys {
-			for j := 0; j < int(stbl.stts.entrys[i].sampleCount); j++ {
-				if iterator == len(track.samplelist) {
-					break
-				}
-				track.samplelist[iterator].dts = uint64(stbl.stts.entrys[i].sampleDelta) + track.samplelist[iterator-1].dts
-				iterator++
-			}
-		}
+	}
+	return nil
+}
 
-		// no ctts table, so pts == dts
-		if stbl.ctts == nil || stbl.ctts.entryCount == 0 {
-			for i := range track.samplelist {
-				track.samplelist[i].pts = track.samplelist[i].dts
+// buildSampleList puts the tables of each track together into a list of its samples.
+func (demuxer *MovDemuxer) buildSampleList() {
+	starts := make([]float64, len(demuxer.tracks))
+	earliest := 0.0
+	for i, track := range demuxer.tracks {
+		starts[i] = track.start(demuxer.mp4Info.Timescale)
+		earliest = math.Min(earliest, starts[i])
+	}
+	for i, track := range demuxer.tracks {
+		track.samplelist = make([]sampleEntry, track.stbltable.stsz.sampleCount)
+		if len(track.samplelist) == 0 {
+			continue
+		}
+		track.placeSamples()
+		// No time can be below 0, so all tracks move by the same amount.
+		track.timeSamples(uint64(math.Round((starts[i] - earliest) * float64(track.timescale))))
+	}
+}
+
+// start returns when the first sample is decoded, in seconds. With pictures that are decoded
+// before they are shown, or sound that is cut off at the start, that is below 0.
+func (track *mp4track) start(fileTimescale uint32) float64 {
+	if track.elst == nil || fileTimescale == 0 {
+		return 0
+	}
+	start := 0.0
+	for _, entry := range track.elst.entrys {
+		if entry.mediaTime >= 0 {
+			return start - float64(entry.mediaTime)/float64(track.timescale)
+		}
+		start += float64(entry.segmentDuration) / float64(fileTimescale)
+	}
+	return start
+}
+
+// placeSamples works out where the samples are. They are in chunks, and a chunk has a place.
+func (track *mp4track) placeSamples() {
+	stbl, samples := track.stbltable, track.samplelist
+	next, run := 0, 0
+	for i := 0; i < int(stbl.stco.entryCount) && next < len(samples); i++ {
+		for run+1 < int(stbl.stsc.entryCount) && int(stbl.stsc.entrys[run+1].firstChunk) <= i+1 {
+			run++
+		}
+		offset := stbl.stco.chunkOffsetlist[i]
+		for j := uint32(0); j < stbl.stsc.entrys[run].samplesPerChunk && next < len(samples); j++ {
+			size := uint64(stbl.stsz.sampleSize)
+			if size == 0 {
+				size = uint64(stbl.stsz.entrySizelist[next])
 			}
-		} else {
-			iterator = 0
-			for i := range stbl.ctts.entrys {
-				for j := 0; j < int(stbl.ctts.entrys[i].sampleCount); j++ {
-					track.samplelist[iterator].pts = track.samplelist[iterator].dts + uint64(stbl.ctts.entrys[i].sampleOffset)
-					iterator++
-				}
+			samples[next].offset, samples[next].size = offset, size
+			offset += size
+			next++
+		}
+	}
+}
+
+// timeSamples works out when the samples are decoded and shown.
+func (track *mp4track) timeSamples(dts uint64) {
+	stbl, samples := track.stbltable, track.samplelist
+	next := 0
+	for _, entry := range stbl.stts.entrys {
+		for j := uint32(0); j < entry.sampleCount && next < len(samples); j++ {
+			samples[next].dts, samples[next].pts = dts, dts
+			dts += uint64(entry.sampleDelta)
+			next++
+		}
+	}
+	for ; next < len(samples); next++ { // the table is too short
+		samples[next].dts, samples[next].pts = dts, dts
+	}
+	if stbl.ctts == nil {
+		return
+	}
+	next = 0
+	for _, entry := range stbl.ctts.entrys {
+		for j := uint32(0); j < entry.sampleCount && next < len(samples); j++ {
+			// The offset can be negative, which must not make the time so.
+			if pts := int64(samples[next].dts) + int64(int32(entry.sampleOffset)); pts > 0 {
+				samples[next].pts = uint64(pts)
+			} else {
+				samples[next].pts = 0
 			}
+			next++
 		}
 	}
 }

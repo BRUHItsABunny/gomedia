@@ -1,6 +1,7 @@
 package mpeg2
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/BRUHItsABunny/gomedia/go-codec"
@@ -62,7 +63,9 @@ type TSMuxer struct {
 	lastPCRTime          uint64 // Last PCR timestamp in ms for interval enforcement
 	timestampOffset      uint64 // Offset added to all PTS/DTS for merging
 	discontinuityPending bool   // Set when next packet should have discontinuity flag
-	OnPacket             func(pkg []byte)
+	packet               [TS_PAKCET_SIZE]byte
+	// OnPacket gets every packet. pkg is only valid until OnPacket returns.
+	OnPacket func(pkg []byte)
 }
 
 func NewTSMuxer() *TSMuxer {
@@ -144,31 +147,7 @@ func (mux *TSMuxer) Write(pid uint16, data []byte, pts uint64, dts uint64) error
 		whichpmt.pcr_pid = pid
 	}
 
-	var withaud bool = false
-
-	if whichstream.streamtype == TS_STREAM_H264 || whichstream.streamtype == TS_STREAM_H265 {
-		codec.SplitFrame(data, func(nalu []byte) bool {
-			if whichstream.streamtype == TS_STREAM_H264 {
-				nalu_type := codec.H264NaluTypeWithoutStartCode(nalu)
-				if nalu_type == codec.H264_NAL_AUD {
-					withaud = true
-					return false
-				} else if codec.IsH264VCLNaluType(nalu_type) {
-					return false
-				}
-				return true
-			} else {
-				nalu_type := codec.H265NaluTypeWithoutStartCode(nalu)
-				if nalu_type == codec.H265_NAL_AUD {
-					withaud = true
-					return false
-				} else if codec.IsH265VCLNaluType(nalu_type) {
-					return false
-				}
-				return true
-			}
-		})
-	}
+	withaud, idr := inspectFrame(whichstream.streamtype, data)
 
 	if mux.pat_period == 0 || mux.pat_period+100 < dts {
 		mux.pat_period = dts
@@ -208,16 +187,37 @@ func (mux *TSMuxer) Write(pid uint16, data []byte, pts uint64, dts uint64) error
 		return nil
 	}
 
-	flag := false
-	switch whichstream.streamtype {
-	case TS_STREAM_H264:
-		flag = codec.IsH264IDRFrame(data)
-	case TS_STREAM_H265:
-		flag = codec.IsH265IDRFrame(data)
-	}
-
-	mux.writePES(whichstream, whichpmt, data, pts*90, dts*90, flag, withaud)
+	mux.writePES(whichstream, whichpmt, data, pts*90, dts*90, idr, withaud)
 	return nil
+}
+
+// inspectFrame says whether a video frame has an access unit delimiter, and whether it can
+// be decoded without the ones before. It stops at the first slice, so that it doesn't have
+// to go through the whole frame.
+func inspectFrame(cid TS_STREAM_TYPE, frame []byte) (delimiter, idr bool) {
+	if cid != TS_STREAM_H264 && cid != TS_STREAM_H265 {
+		return false, false
+	}
+	for {
+		at := bytes.Index(frame, startCode)
+		if at < 0 || at+3 >= len(frame) {
+			return delimiter, false
+		}
+		frame = frame[at+3:]
+		if cid == TS_STREAM_H264 {
+			kind := codec.H264_NAL_TYPE(frame[0] & 0x1f)
+			if codec.IsH264VCLNaluType(kind) {
+				return delimiter, kind == codec.H264_NAL_I_SLICE
+			}
+			delimiter = delimiter || kind == codec.H264_NAL_AUD
+		} else {
+			kind := codec.H265_NAL_TYPE(frame[0] >> 1 & 0x3f)
+			if codec.IsH265VCLNaluType(kind) {
+				return delimiter, kind >= codec.H265_NAL_SLICE_BLA_W_LP
+			}
+			delimiter = delimiter || kind == codec.H265_NAL_AUD
+		}
+	}
 }
 
 func (mux *TSMuxer) writePat(pat *Pat) {
@@ -254,147 +254,126 @@ func (mux *TSMuxer) writePmt(pmt *Pmt, t_pmt *table_pmt) {
 	}
 }
 
+// writePES writes a frame as one PES packet. The packets are built in place: the content of
+// a frame is copied once, from data into the packet.
 func (mux *TSMuxer) writePES(pes *pes_stream, pmt *table_pmt, data []byte, pts uint64, dts uint64, idr_flag bool, withaud bool) {
-	var firstPesPacket bool = true
-	bsw := codec.NewBitStreamWriter(TS_PAKCET_SIZE)
-	for {
-		bsw.Reset()
-		var tshdr TSPacket
-		if firstPesPacket {
-			tshdr.Payload_unit_start_indicator = 1
-		}
-		tshdr.PID = pes.pid
-		tshdr.Adaptation_field_control = 0x01
-		tshdr.Continuity_counter = pes.cc
-		headlen := 4
+	var header [pesHeaderSize + 8]byte
+	front := header[:pesHeaderSize]
+	if !withaud && pes.streamtype == TS_STREAM_H264 {
+		front = append(front, H264_AUD_NALU...)
+	} else if !withaud && pes.streamtype == TS_STREAM_H265 {
+		front = append(front, H265_AUD_NALU...)
+	}
+	putPESHeader(front, uint8(findPESIDByStreamType(pes.streamtype)), len(data), pts, dts, idr_flag)
+
+	packet := mux.packet[:]
+	for first := true; first || len(data) > 0; first = false {
+		packet[0] = 0x47
+		packet[1] = byte(pes.pid>>8) & 0x1f
+		packet[2] = byte(pes.pid)
+		packet[3] = 0x10 | pes.cc
 		pes.cc = (pes.cc + 1) % 16
-		var adaptation *Adaptation_field = nil
-
-		// Set discontinuity indicator if pending (for merging TS files)
-		if firstPesPacket && mux.discontinuityPending {
-			if adaptation == nil {
-				adaptation = new(Adaptation_field)
-				headlen += 2
-			}
-			tshdr.Adaptation_field_control = tshdr.Adaptation_field_control | 0x20
-			adaptation.Discontinuity_indicator = 1
-			mux.discontinuityPending = false
+		at := 4
+		if first {
+			packet[1] |= 0x40
 		}
-
-		if firstPesPacket && idr_flag {
-			if adaptation == nil {
-				adaptation = new(Adaptation_field)
-				headlen += 2
-			}
-			tshdr.Adaptation_field_control = tshdr.Adaptation_field_control | 0x20
-			adaptation.Random_access_indicator = 1
+		at = mux.putAdaptation(packet, at, pes, pmt, pts, dts, first, first && idr_flag)
+		if !first {
+			front = nil
 		}
-
-		// Insert PCR on PCR stream at most every 100ms (spec max).
-		// Always insert on the very first packet; thereafter only when
-		// enough time has elapsed.
-		currentTimeMs := dts / 90 // Convert from 90kHz to ms
-		if dts == 0 {
-			currentTimeMs = pts / 90
+		if room := TS_PAKCET_SIZE - at - len(front) - len(data); room > 0 {
+			at = putStuffing(packet, at, room)
 		}
-		needPCR := false
-		if pes.pid == pmt.pcr_pid {
-			if mux.lastPCRTime == 0 {
-				needPCR = true
-			} else if currentTimeMs > mux.lastPCRTime+100 {
-				needPCR = true
-			}
-		}
-
-		if needPCR {
-			if adaptation == nil {
-				adaptation = new(Adaptation_field)
-				headlen += 2
-			}
-			tshdr.Adaptation_field_control = tshdr.Adaptation_field_control | 0x20
-			adaptation.PCR_flag = 1
-			var pcr_base uint64 = 0
-			var pcr_ext uint16 = 0
-			if dts == 0 {
-				pcr_base = pts
-				pcr_ext = 0
-			} else {
-				pcr_base = dts
-				pcr_ext = 0
-			}
-			adaptation.Program_clock_reference_base = pcr_base
-			adaptation.Program_clock_reference_extension = pcr_ext
-			headlen += 6
-			mux.lastPCRTime = currentTimeMs
-		}
-
-		var payload []byte
-		var pespkg *PesPacket = nil
-		if firstPesPacket {
-			oldheadlen := headlen
-			headlen += 19
-			if !withaud && pes.streamtype == TS_STREAM_H264 {
-				headlen += 6
-				payload = append(payload, H264_AUD_NALU...)
-			} else if !withaud && pes.streamtype == TS_STREAM_H265 {
-				payload = append(payload, H265_AUD_NALU...)
-				headlen += 7
-			}
-			pespkg = NewPesPacket()
-			pespkg.PTS_DTS_flags = 0x03
-			pespkg.PES_header_data_length = 10
-			pespkg.Pts = pts
-			pespkg.Dts = dts
-			pespkg.Stream_id = uint8(findPESIDByStreamType(pes.streamtype))
-			if idr_flag {
-				pespkg.Data_alignment_indicator = 1
-			}
-			if headlen-oldheadlen-6+len(data) > 0xFFFF {
-				pespkg.PES_packet_length = 0
-			} else {
-				pespkg.PES_packet_length = uint16(len(data) + headlen - oldheadlen - 6)
-			}
-
-		}
-
-		if len(data)+headlen < TS_PAKCET_SIZE {
-			if adaptation == nil {
-				adaptation = new(Adaptation_field)
-				headlen += 1
-				if TS_PAKCET_SIZE-len(data)-headlen >= 1 {
-					headlen += 1
-				} else {
-					adaptation.SingleStuffingByte = true
-				}
-			}
-			adaptation.Stuffing_byte = uint8(TS_PAKCET_SIZE - len(data) - headlen)
-			payload = append(payload, data...)
-			data = data[:0]
-		} else {
-			payload = append(payload, data[0:TS_PAKCET_SIZE-headlen]...)
-			data = data[TS_PAKCET_SIZE-headlen:]
-		}
-
-		if adaptation != nil {
-			tshdr.Field = adaptation
-			tshdr.Adaptation_field_control |= 0x02
-		}
-		tshdr.EncodeHeader(bsw)
-		if pespkg != nil {
-			pespkg.Pes_payload = payload
-			pespkg.Encode(bsw)
-		} else {
-			bsw.PutBytes(payload)
-		}
-		firstPesPacket = false
+		at += copy(packet[at:], front)
+		data = data[copy(packet[at:], data):]
 		if mux.OnPacket != nil {
-			if len(bsw.Bits()) != TS_PAKCET_SIZE {
-				panic("packet ts packet failed")
-			}
-			mux.OnPacket(bsw.Bits())
-		}
-		if len(data) == 0 {
-			break
+			mux.OnPacket(packet)
 		}
 	}
+}
+
+// pcrInterval is how often the clock is written, in milliseconds.
+const pcrInterval = 40
+
+// pesHeaderSize is the size of a PES header with both timestamps.
+const pesHeaderSize = 19
+
+func putPESHeader(header []byte, id uint8, size int, pts, dts uint64, aligned bool) {
+	length := size + len(header) - 6
+	if length > 0xffff {
+		length = 0 // it ends where the next one begins
+	}
+	copy(header, []byte{0x00, 0x00, 0x01, id, byte(length >> 8), byte(length), 0x80, 0xc0, 10})
+	if aligned {
+		header[6] |= 0x04
+	}
+	putTimestamp(header[9:], 0x3, pts)
+	putTimestamp(header[14:], 0x1, dts)
+}
+
+func putTimestamp(to []byte, prefix byte, time uint64) {
+	to[0] = prefix<<4 | byte(time>>30)&0x07<<1 | 1
+	to[1] = byte(time >> 22)
+	to[2] = byte(time>>15)<<1 | 1
+	to[3] = byte(time >> 7)
+	to[4] = byte(time)<<1 | 1
+}
+
+// putAdaptation writes the adaptation field if the packet needs one, and returns where the
+// next thing goes.
+func (mux *TSMuxer) putAdaptation(packet []byte, at int, pes *pes_stream, pmt *table_pmt, pts, dts uint64, first, idr bool) int {
+	var flags byte
+	if first && mux.discontinuityPending {
+		// The timestamps jump here, which merging files can cause.
+		flags |= 0x80
+		mux.discontinuityPending = false
+	}
+	if idr {
+		flags |= 0x40
+	}
+	// The clock has to be in the stream every 100ms at least. It can only be written with a
+	// frame, so aim for less than half of that.
+	clock := dts
+	if dts == 0 {
+		clock = pts
+	}
+	if pes.pid == pmt.pcr_pid && (mux.lastPCRTime == 0 || clock/90 >= mux.lastPCRTime+pcrInterval) {
+		flags |= 0x10
+		mux.lastPCRTime = clock / 90
+	}
+	if flags == 0 {
+		return at
+	}
+	packet[3] |= 0x20
+	packet[at], packet[at+1] = 1, flags
+	if flags&0x10 != 0 {
+		packet[at] = 7
+		packet[at+2] = byte(clock >> 25)
+		packet[at+3] = byte(clock >> 17)
+		packet[at+4] = byte(clock >> 9)
+		packet[at+5] = byte(clock >> 1)
+		packet[at+6] = byte(clock << 7)
+		packet[at+7] = 0
+	}
+	return at + 1 + int(packet[at])
+}
+
+// putStuffing fills up a packet that has less to carry. The filling goes in front of the
+// payload, into the adaptation field.
+func putStuffing(packet []byte, at, room int) int {
+	end := at + room
+	if packet[3]&0x20 == 0 {
+		packet[3] |= 0x20
+		packet[at] = byte(room - 1)
+		if at++; room > 1 {
+			packet[at] = 0
+			at++
+		}
+	} else {
+		packet[4] += byte(room)
+	}
+	for ; at < end; at++ {
+		packet[at] = 0xff
+	}
+	return end
 }

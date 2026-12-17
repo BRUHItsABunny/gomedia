@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/BRUHItsABunny/gomedia/go-codec"
+	"github.com/BRUHItsABunny/gomedia/internal/bufseek"
 )
 
 // TrackInfo contains information about a track
@@ -79,6 +80,11 @@ type Demuxer struct {
 	segmentSize   uint64
 	clusterOffset int64
 
+	// ReuseBuffer makes ReadPacket use the same memory for every packet, which is faster. The
+	// data of a packet is then only valid until the next call.
+	ReuseBuffer bool
+	frame       []byte
+
 	// Callbacks
 	OnPacket func(packet *Packet)
 }
@@ -86,7 +92,7 @@ type Demuxer struct {
 // CreateWebMDemuxer creates a new WebM demuxer
 func CreateWebMDemuxer(r io.ReadSeeker) *Demuxer {
 	return &Demuxer{
-		reader: r,
+		reader: bufseek.NewReader(r),
 		Info: WebMInfo{
 			TimestampScale: DefaultTimestampScale,
 		},
@@ -177,7 +183,7 @@ func (d *Demuxer) parseSegmentHeader() error {
 
 		elem, err := ReadElement(d.reader)
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return err
@@ -489,7 +495,11 @@ func (d *Demuxer) ReadPacket() (*Packet, error) {
 		case IDSimpleBlock:
 			return d.parseSimpleBlock(elem.Size)
 		case IDBlockGroup:
-			return d.parseBlockGroup(elem.Size)
+			packet, err := d.parseBlockGroup(elem.Size)
+			if packet == nil && err == nil {
+				continue // there is no block in it
+			}
+			return packet, err
 		default:
 			// Skip unknown elements
 			if _, err := d.reader.Seek(int64(elem.Size), io.SeekCurrent); err != nil {
@@ -532,13 +542,12 @@ func (d *Demuxer) parseSimpleBlock(size uint64) (*Packet, error) {
 	// Check for lacing
 	lacingType := (flags >> 1) & 0x03
 	if lacingType != LacingNone {
-		// For now, handle lacing by reading all data and returning first frame
-		// TODO: Implement proper lacing support
+		return nil, errLacing
 	}
 
 	// Read frame data
-	data := make([]byte, dataSize)
-	if _, err := io.ReadFull(d.reader, data); err != nil {
+	data, err := d.readFrame(dataSize)
+	if err != nil {
 		return nil, err
 	}
 
@@ -614,7 +623,7 @@ func (d *Demuxer) parseBlockGroup(size uint64) (*Packet, error) {
 // parseBlock parses a Block element (same format as SimpleBlock but without keyframe flag)
 func (d *Demuxer) parseBlock(size uint64) (*Packet, error) {
 	if size < 4 {
-		return nil, errors.New("Block too small")
+		return nil, errors.New("block too small")
 	}
 
 	// Read track number
@@ -636,14 +645,17 @@ func (d *Demuxer) parseBlock(size uint64) (*Packet, error) {
 		return nil, err
 	}
 	flags := flagsByte[0]
+	if (flags>>1)&0x03 != LacingNone {
+		return nil, errLacing
+	}
 
 	// Calculate data size
 	headerSize := trackNumLen + 2 + 1
 	dataSize := int(size) - headerSize
 
 	// Read frame data
-	data := make([]byte, dataSize)
-	if _, err := io.ReadFull(d.reader, data); err != nil {
+	data, err := d.readFrame(dataSize)
+	if err != nil {
 		return nil, err
 	}
 
@@ -697,7 +709,7 @@ type OpusIDHeader struct {
 // ParseOpusCodecPrivate parses the Opus codec private data
 func ParseOpusCodecPrivate(data []byte) (*OpusIDHeader, error) {
 	if len(data) < 19 {
-		return nil, errors.New("Opus codec private too small")
+		return nil, errors.New("opus codec private too small")
 	}
 	if !bytes.Equal(data[:8], []byte("OpusHead")) {
 		return nil, errors.New("invalid Opus codec private")
@@ -712,4 +724,16 @@ func ParseOpusCodecPrivate(data []byte) (*OpusIDHeader, error) {
 	head.ChannelMap = data[18]
 
 	return head, nil
+}
+
+// readFrame reads the data of a frame.
+func (d *Demuxer) readFrame(size int) ([]byte, error) {
+	if d.ReuseBuffer && size >= 0 && size <= cap(d.frame) {
+		data := d.frame[:size]
+		_, err := io.ReadFull(d.reader, data)
+		return data, err
+	}
+	data, err := readSized(d.reader, size)
+	d.frame = data
+	return data, err
 }

@@ -65,9 +65,3 @@ func (hmhd *HintMediaHeaderBox) Encode() (int, []byte) {
 	offset += 8
 	return offset, buf
 }
-
-func makeHmhdBox() []byte {
-	hmhd := NewHintMediaHeaderBox()
-	_, hmhdbox := hmhd.Encode()
-	return hmhdbox
-}

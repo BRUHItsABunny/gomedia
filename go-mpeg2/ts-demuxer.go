@@ -1,31 +1,49 @@
 package mpeg2
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/BRUHItsABunny/gomedia/go-codec"
 )
 
-type pakcet_t struct {
-	payload []byte
-	pts     uint64
-	dts     uint64
-}
+const (
+	// readSize is how much the demuxer reads at a time.
+	readSize = 512 * TS_PAKCET_SIZE
+	// maxFrameSize is far above any real frame. Data that never has an end is refused there.
+	maxFrameSize = 128 << 20
+)
 
-func newPacket_t(size uint32) *pakcet_t {
-	return &pakcet_t{
-		payload: make([]byte, 0, size),
-		pts:     0,
-		dts:     0,
-	}
-}
+var (
+	errFrameTooLarge = errors.New("mpegts: a frame is too large")
+	errNoPackets     = errors.New("mpegts: there is no packet in this")
+	startCode        = []byte{0x00, 0x00, 0x01}
+)
 
+// tsstream is an elementary stream, with the frame that is being put together.
 type tsstream struct {
+	pid     uint16
 	cid     TS_STREAM_TYPE
-	pes_sid PES_STREMA_ID
-	pes_pkg *PesPacket
-	pkg     *pakcet_t
+	kind    PES_STREMA_ID
+	pes     *PesPacket // only for OnTSPacket
+	payload []byte
+	pts     uint64 // of the frame in payload
+	dts     uint64
+	pesPts  uint64 // of the latest PES packet
+	pesDts  uint64
+	begun   bool
+
+	// Where the search for the end of a video frame is. Everything before scan was searched,
+	// so that no byte is looked at twice.
+	scan    int
+	started bool // payload begins with a start code
+	vcl     bool // there is a slice in the frame
+
+	// For OnPES: the number of the latest packet, and whether this one has a time.
+	counter byte
+	timed   bool
 }
 
 type tsprogram struct {
@@ -33,398 +51,460 @@ type tsprogram struct {
 	streams map[uint16]*tsstream
 }
 
+// TSDemuxer takes an MPEG-TS stream apart into frames.
 type TSDemuxer struct {
-	programs   map[uint16]*tsprogram
-	OnFrame    func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64)
+	programs map[uint16]*tsprogram
+	streams  map[uint16]*tsstream
+	order    []*tsstream // of appearance, so that flush has a fixed order
+
+	lastPID    uint16
+	lastStream *tsstream
+	buffer     []byte
+
+	// OnFrame gets every frame: a picture with start codes but without access unit
+	// delimiter, or the content of one audio packet. The times are in milliseconds. frame is
+	// only valid until OnFrame returns.
+	OnFrame func(cid TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64)
+	// OnStream gets every stream when it is found. An error ends Input with it. It can be nil.
+	OnStream func(pid uint16, cid TS_STREAM_TYPE) error
+	// OnPES replaces OnFrame. It gets every PES packet whole and as it is, which is a picture
+	// or a group of sounds in nearly every stream, with its times in 1/90000 of a second. One
+	// that has no time, or that misses a part in the middle, is left out. A missing end can't
+	// be told from the end of a segment, so that one comes as it is. data is only valid until
+	// OnPES returns. An error ends Input with it.
+	OnPES func(pid uint16, cid TS_STREAM_TYPE, data []byte, pts uint64, dts uint64) error
+	// OnTSPacket gets every packet with its fields decoded. It makes demuxing a lot slower.
 	OnTSPacket func(pkg *TSPacket)
 }
 
+// NewTSDemuxer returns a demuxer. Set OnFrame before using it.
 func NewTSDemuxer() *TSDemuxer {
 	return &TSDemuxer{
-		programs:   make(map[uint16]*tsprogram),
-		OnFrame:    nil,
-		OnTSPacket: nil,
+		programs: make(map[uint16]*tsprogram),
+		streams:  make(map[uint16]*tsstream),
 	}
 }
 
+// Input reads r to its end, and passes on all frames in it. It can be called again with
+// the next piece of the same stream, such as the next segment of a playlist. A piece has to
+// end at the end of a frame. Damage is skipped, but data without any packet is an error.
 func (demuxer *TSDemuxer) Input(r io.Reader) error {
-	var err error = nil
-	var buf []byte
+	if demuxer.buffer == nil {
+		demuxer.buffer = make([]byte, readSize)
+	}
+	have, synced, packets, empty := 0, false, 0, true
 	for {
-		if len(buf) > TS_PAKCET_SIZE {
-			buf = buf[TS_PAKCET_SIZE:]
-		} else {
-			if err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					break
-				}
-				return err
-			}
-			buf, err = demuxer.probe(r)
-			if err != nil && buf == nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return err
-			}
-		}
-
-		bs := codec.NewBitStream(buf[:TS_PAKCET_SIZE])
-		var pkg TSPacket
-		if err := pkg.DecodeHeader(bs); err != nil {
+		n, err := io.ReadFull(r, demuxer.buffer[have:])
+		have += n
+		empty = empty && n == 0
+		ended := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if err != nil && !ended {
 			return err
 		}
-		if pkg.PID == uint16(TS_PID_PAT) {
-			if pkg.Payload_unit_start_indicator == 1 {
-				bs.SkipBits(8)
+		data := demuxer.buffer[:have]
+		for len(data) >= TS_PAKCET_SIZE {
+			if data[0] != 0x47 || (!synced && len(data) > TS_PAKCET_SIZE && data[TS_PAKCET_SIZE] != 0x47) {
+				synced = false
+				next := resync(data)
+				if next == 0 { // it can't be told before there is more
+					break
+				}
+				data = data[next:]
+				continue
 			}
-			pkg.Payload, err = ReadSection(TS_TID_PAS, bs)
-			if err != nil {
+			synced = true
+			packets++
+			if err := demuxer.packet(data[:TS_PAKCET_SIZE]); err != nil {
 				return err
 			}
-			pat := pkg.Payload.(*Pat)
-			for _, pmt := range pat.Pmts {
-				if pmt.Program_number != 0x0000 {
-					if _, found := demuxer.programs[pmt.PID]; !found {
-						demuxer.programs[pmt.PID] = &tsprogram{pn: 0, streams: make(map[uint16]*tsstream)}
-					}
-				}
-			}
-		} else if pkg.PID == TS_PID_Nil {
-			continue
-		} else {
-			for p, s := range demuxer.programs {
-				if p == pkg.PID { // pmt table
-					if pkg.Payload_unit_start_indicator == 1 {
-						bs.SkipBits(8) //pointer filed
-					}
-					pkg.Payload, err = ReadSection(TS_TID_PMS, bs)
-					if err != nil {
-						return err
-					}
-					pmt := pkg.Payload.(*Pmt)
-					s.pn = pmt.Program_number
-					for _, ps := range pmt.Streams {
-						if _, found := s.streams[ps.Elementary_PID]; !found {
-							s.streams[ps.Elementary_PID] = &tsstream{
-								cid:     TS_STREAM_TYPE(ps.StreamType),
-								pes_sid: findPESIDByStreamType(TS_STREAM_TYPE(ps.StreamType)),
-								pes_pkg: NewPesPacket(),
-							}
-						}
-					}
-				} else {
-					for sid, stream := range s.streams {
-						if sid != pkg.PID {
-							continue
-						}
-						if pkg.Payload_unit_start_indicator == 1 {
-							err := stream.pes_pkg.Decode(bs)
-							// ignore error if it was a short payload read, next ts packet should append missing data
-							if err != nil && !(errors.Is(err, errNeedMore) && stream.pes_pkg.Pes_payload != nil) {
-								return err
-							}
-							pkg.Payload = stream.pes_pkg
-						} else {
-							stream.pes_pkg.Pes_payload = bs.RemainData()
-							pkg.Payload = bs.RemainData()
-						}
-						stype := findPESIDByStreamType(stream.cid)
-						if stype == PES_STREAM_AUDIO {
-							demuxer.doAudioPesPacket(stream, pkg.Payload_unit_start_indicator)
-						} else if stype == PES_STREAM_VIDEO {
-							demuxer.doVideoPesPacket(stream, pkg.Payload_unit_start_indicator)
-						} else if stype == PES_STREAM_PRIVATE {
-							demuxer.doPrivatePesPacket(stream, pkg.Payload_unit_start_indicator)
-						}
-					}
-				}
-			}
+			data = data[TS_PAKCET_SIZE:]
 		}
-		if demuxer.OnTSPacket != nil {
-			demuxer.OnTSPacket(&pkg)
+		if ended {
+			break
 		}
+		have = copy(demuxer.buffer, data)
 	}
-	demuxer.flush()
+	if err := demuxer.flush(); err != nil {
+		return err
+	}
+	if packets == 0 && !empty {
+		return errNoPackets
+	}
 	return nil
 }
 
-func (demuxer *TSDemuxer) probe(r io.Reader) ([]byte, error) {
-	buf := make([]byte, TS_PAKCET_SIZE, 2*TS_PAKCET_SIZE)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, err
+// resync returns how much to skip to the next place that looks like a packet: a sync byte
+// with another one a packet further.
+func resync(data []byte) int {
+	for at := 1; at < len(data); at++ {
+		next := bytes.IndexByte(data[at:], 0x47)
+		if next < 0 {
+			return len(data)
+		}
+		at += next
+		if at+TS_PAKCET_SIZE >= len(data) || data[at+TS_PAKCET_SIZE] == 0x47 {
+			return at
+		}
 	}
-	if buf[0] == 0x47 {
-		return buf, nil
+	return len(data)
+}
+
+// packet handles one packet of 188 bytes.
+func (demuxer *TSDemuxer) packet(packet []byte) error {
+	if demuxer.OnTSPacket != nil {
+		if err := demuxer.describe(packet); err != nil {
+			return err
+		}
 	}
-	buf = buf[:2*TS_PAKCET_SIZE]
-	if _, err := io.ReadFull(r, buf[TS_PAKCET_SIZE:]); err != nil {
-		return nil, err
+	pid := uint16(packet[1]&0x1f)<<8 | uint16(packet[2])
+	begins := packet[1]&0x40 != 0
+	at := 4
+	if packet[3]&0x20 != 0 {
+		at += 1 + int(packet[4])
 	}
-LOOP:
-	i := 0
-	for ; i < TS_PAKCET_SIZE; i++ {
-		if buf[i] == 0x47 && buf[i+TS_PAKCET_SIZE] == 0x47 {
+	if packet[3]&0x10 == 0 || at >= len(packet) {
+		return nil // it has no payload
+	}
+	payload := packet[at:]
+
+	stream := demuxer.lastStream
+	if stream == nil || pid != demuxer.lastPID {
+		if stream = demuxer.streams[pid]; stream == nil {
+			return demuxer.table(pid, payload, begins)
+		}
+		demuxer.lastPID, demuxer.lastStream = pid, stream
+	}
+	if demuxer.OnPES != nil {
+		return demuxer.whole(stream, packet, payload, begins)
+	}
+	if begins {
+		payload = stream.begin(payload)
+	}
+	if stream.kind == PES_STREAM_VIDEO {
+		return demuxer.video(stream, payload)
+	}
+	return demuxer.sound(stream, payload, begins)
+}
+
+// table handles the packets that say which streams there are.
+func (demuxer *TSDemuxer) table(pid uint16, payload []byte, begins bool) error {
+	if !begins {
+		return nil
+	}
+	if pid == uint16(TS_PID_PAT) {
+		for content := tableContent(payload, 0x00); len(content) >= 4; content = content[4:] {
+			number := uint16(content[0])<<8 | uint16(content[1])
+			pmt := uint16(content[2]&0x1f)<<8 | uint16(content[3])
+			if _, found := demuxer.programs[pmt]; !found && number != 0 { // 0 is the network
+				demuxer.programs[pmt] = &tsprogram{streams: make(map[uint16]*tsstream)}
+			}
+		}
+		return nil
+	}
+	program, found := demuxer.programs[pid]
+	if !found {
+		return nil
+	}
+	content := tableContent(payload, 0x02)
+	if len(content) < 4 {
+		return nil
+	}
+	program.pn = uint16(payload[int(payload[0])+4])<<8 | uint16(payload[int(payload[0])+5])
+	skip := 4 + (int(content[2]&0x0f)<<8 | int(content[3]))
+	for skip+5 <= len(content) {
+		content = content[skip:]
+		skip = 5 + (int(content[3]&0x0f)<<8 | int(content[4]))
+		sid := uint16(content[1]&0x1f)<<8 | uint16(content[2])
+		if _, found := demuxer.streams[sid]; found {
+			continue
+		}
+		cid := TS_STREAM_TYPE(content[0])
+		stream := &tsstream{pid: sid, cid: cid, kind: findPESIDByStreamType(cid), pes: NewPesPacket()}
+		program.streams[sid] = stream
+		demuxer.streams[sid] = stream
+		demuxer.order = append(demuxer.order, stream)
+		if demuxer.OnStream != nil {
+			if err := demuxer.OnStream(sid, cid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// tableContent returns the entries of a table, without its header and checksum. It is empty
+// for another table than id, and for one that is cut off.
+func tableContent(payload []byte, id byte) []byte {
+	at := 1 + int(payload[0])
+	if at+8 > len(payload) || payload[at] != id {
+		return nil
+	}
+	end := at + 3 + (int(payload[at+1]&0x0f)<<8 | int(payload[at+2])) - 4
+	if end > len(payload) {
+		end = len(payload)
+	}
+	if end < at+8 {
+		return nil
+	}
+	return payload[at+8 : end]
+}
+
+// begin reads the header of a PES packet, and returns what follows it.
+func (stream *tsstream) begin(payload []byte) []byte {
+	if len(payload) < 9 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
+		return payload
+	}
+	at := 9 + int(payload[8])
+	if at > len(payload) {
+		at = len(payload)
+	}
+	if payload[7]&0x80 != 0 && at >= 14 {
+		stream.pesPts = readTimestamp(payload[9:])
+		stream.pesDts = stream.pesPts
+		if payload[7]&0x40 != 0 && at >= 19 {
+			stream.pesDts = readTimestamp(payload[14:])
+		}
+	}
+	return payload[at:]
+}
+
+func readTimestamp(b []byte) uint64 {
+	return uint64(b[0]>>1&0x07)<<30 | uint64(b[1])<<22 | uint64(b[2]>>1)<<15 | uint64(b[3])<<7 | uint64(b[4]>>1)
+}
+
+// sound handles a packet of everything that isn't video. A PES packet is one frame there.
+func (demuxer *TSDemuxer) sound(stream *tsstream, payload []byte, begins bool) error {
+	if len(stream.payload) > 0 && (begins || stream.pesPts != stream.pts) {
+		demuxer.emit(stream, stream.payload)
+		stream.payload = stream.payload[:0]
+	}
+	if len(stream.payload) > maxFrameSize {
+		return errFrameTooLarge
+	}
+	stream.payload = append(stream.payload, payload...)
+	stream.pts, stream.dts = stream.pesPts, stream.pesDts
+	return nil
+}
+
+// video handles a packet of video. A frame ends where the next one begins, which is not
+// always where a PES packet does.
+func (demuxer *TSDemuxer) video(stream *tsstream, payload []byte) error {
+	if !stream.begun {
+		stream.begun = true
+		stream.pts, stream.dts = stream.pesPts, stream.pesDts
+	}
+	if len(stream.payload) > maxFrameSize {
+		return errFrameTooLarge
+	}
+	stream.payload = append(stream.payload, payload...)
+	if demuxer.split(stream) {
+		stream.pts, stream.dts = stream.pesPts, stream.pesDts
+	}
+	return nil
+}
+
+// split passes on the frames that are complete. It returns whether there were any.
+func (demuxer *TSDemuxer) split(stream *tsstream) bool {
+	data := stream.payload
+	begin, emitted := 0, false
+	for {
+		next := bytes.Index(data[stream.scan:], startCode)
+		if next < 0 {
+			if len(data)-stream.scan > 2 {
+				stream.scan = len(data) - 2 // a start code can be half there
+			}
 			break
 		}
-	}
-	if i == 0 {
-		return buf, nil
-	} else if i < TS_PAKCET_SIZE {
-		copy(buf, buf[i:])
-		if _, err := io.ReadFull(r, buf[2*TS_PAKCET_SIZE-i:]); err != nil {
-			return buf[:TS_PAKCET_SIZE], err
-		} else {
-			return buf, nil
+		code := stream.scan + next
+		unit := code + len(startCode)
+		// The type of the unit, and the first bit of a slice, have to be there.
+		need := 2
+		if stream.cid == TS_STREAM_H265 {
+			need = 3
 		}
-	} else {
-		copy(buf, buf[TS_PAKCET_SIZE:])
-		if _, err := io.ReadFull(r, buf[TS_PAKCET_SIZE:]); err != nil {
-			return buf[:TS_PAKCET_SIZE], err
+		if len(data)-unit < need {
+			stream.scan = code
+			break
 		}
-		goto LOOP
+		if code > 0 && data[code-1] == 0x00 {
+			code-- // it is a start code of four bytes
+		}
+		if !stream.started {
+			stream.started = true
+			begin = code
+		}
+		slice, first := stream.unit(data[unit:])
+		if stream.vcl && first {
+			demuxer.emitVideo(stream, data[begin:code])
+			begin, emitted, stream.vcl = code, true, false
+		}
+		stream.vcl = stream.vcl || slice
+		stream.scan = unit
 	}
+	if begin > 0 {
+		stream.payload = data[:copy(data, data[begin:])]
+		stream.scan -= begin
+	}
+	return emitted
 }
 
-func (demuxer *TSDemuxer) flush() {
-	for _, pm := range demuxer.programs {
-		for _, stream := range pm.streams {
-			if stream.pkg == nil || len(stream.pkg.payload) == 0 {
-				continue
-			}
-
-			if demuxer.OnFrame == nil {
-				continue
-			}
-			if stream.cid == TS_STREAM_H264 || stream.cid == TS_STREAM_H265 {
-				audLen := 0
-				codec.SplitFrameWithStartCode(stream.pkg.payload, func(nalu []byte) bool {
-					if stream.cid == TS_STREAM_H264 {
-						if codec.H264NaluType(nalu) == codec.H264_NAL_AUD {
-							audLen += len(nalu)
-						}
-					} else {
-						if codec.H265NaluType(nalu) == codec.H265_NAL_AUD {
-							audLen += len(nalu)
-						}
-					}
-					return false
-				})
-				demuxer.OnFrame(stream.cid, stream.pkg.payload[audLen:], stream.pkg.pts/90, stream.pkg.dts/90)
-			} else {
-				demuxer.OnFrame(stream.cid, stream.pkg.payload, stream.pkg.pts/90, stream.pkg.dts/90)
-			}
-			stream.pkg = nil
-		}
-	}
-}
-
-func (demuxer *TSDemuxer) doVideoPesPacket(stream *tsstream, start uint8) {
-	if stream.cid != TS_STREAM_H264 && stream.cid != TS_STREAM_H265 {
-		return
-	}
-	if stream.pkg == nil {
-		stream.pkg = newPacket_t(1024)
-		stream.pkg.pts = stream.pes_pkg.Pts
-		stream.pkg.dts = stream.pes_pkg.Dts
-	}
-	stream.pkg.payload = append(stream.pkg.payload, stream.pes_pkg.Pes_payload...)
-	update := false
+// unit says whether a NAL unit is a slice, and whether a new frame begins with it when there
+// already is a slice.
+func (stream *tsstream) unit(unit []byte) (slice, first bool) {
 	if stream.cid == TS_STREAM_H264 {
-		update = demuxer.splitH264Frame(stream)
-	} else {
-		update = demuxer.splitH265Frame(stream)
+		switch kind := codec.H264_NAL_TYPE(unit[0] & 0x1f); kind {
+		case codec.H264_NAL_AUD, codec.H264_NAL_SPS, codec.H264_NAL_PPS, codec.H264_NAL_SEI:
+			return false, true
+		default:
+			return codec.IsH264VCLNaluType(kind), codec.IsH264VCLNaluType(kind) && unit[1]&0x80 != 0
+		}
 	}
-	if update {
-		stream.pkg.pts = stream.pes_pkg.Pts
-		stream.pkg.dts = stream.pes_pkg.Dts
+	switch kind := codec.H265_NAL_TYPE(unit[0] >> 1 & 0x3f); kind {
+	case codec.H265_NAL_AUD, codec.H265_NAL_SPS, codec.H265_NAL_PPS, codec.H265_NAL_VPS, codec.H265_NAL_SEI:
+		return false, true
+	default:
+		return codec.IsH265VCLNaluType(kind), codec.IsH265VCLNaluType(kind) && unit[2]&0x80 != 0
 	}
 }
 
-func (demuxer *TSDemuxer) doPrivatePesPacket(stream *tsstream, start uint8) {
-	// Handle private/metadata streams like ID3
-	if stream.pkg == nil {
-		stream.pkg = newPacket_t(1024)
-		stream.pkg.pts = stream.pes_pkg.Pts
-		stream.pkg.dts = stream.pes_pkg.Dts
-	}
-
-	if len(stream.pkg.payload) > 0 && start == 1 {
-		if demuxer.OnFrame != nil {
-			demuxer.OnFrame(stream.cid, stream.pkg.payload, stream.pkg.pts/90, stream.pkg.dts/90)
-		}
-		stream.pkg.payload = stream.pkg.payload[:0]
-	}
-	stream.pkg.payload = append(stream.pkg.payload, stream.pes_pkg.Pes_payload...)
-	stream.pkg.pts = stream.pes_pkg.Pts
-	stream.pkg.dts = stream.pes_pkg.Dts
+// emitVideo passes on a frame without the delimiter it may begin with.
+func (demuxer *TSDemuxer) emitVideo(stream *tsstream, frame []byte) {
+	demuxer.emit(stream, frame[delimiterLength(stream.cid, frame):])
 }
 
-func (demuxer *TSDemuxer) doAudioPesPacket(stream *tsstream, start uint8) {
-	if stream.cid != TS_STREAM_AAC && stream.cid != TS_STREAM_AUDIO_MPEG1 && stream.cid != TS_STREAM_AUDIO_MPEG2 {
-		return
+// delimiterLength returns how long the access unit delimiter at the start of a frame is.
+func delimiterLength(cid TS_STREAM_TYPE, frame []byte) int {
+	at := bytes.Index(frame, startCode)
+	if at < 0 || at > 1 || at+3 >= len(frame) {
+		return 0
 	}
-
-	if stream.pkg == nil {
-		stream.pkg = newPacket_t(1024)
-		stream.pkg.pts = stream.pes_pkg.Pts
-		stream.pkg.dts = stream.pes_pkg.Dts
+	kind := frame[at+3]
+	if (cid == TS_STREAM_H264 && kind&0x1f != byte(codec.H264_NAL_AUD)) || (cid == TS_STREAM_H265 && kind>>1&0x3f != byte(codec.H265_NAL_AUD)) {
+		return 0
 	}
-
-	if len(stream.pkg.payload) > 0 && (start == 1 || stream.pes_pkg.Pts != stream.pkg.pts) {
-		if demuxer.OnFrame != nil {
-			demuxer.OnFrame(stream.cid, stream.pkg.payload, stream.pkg.pts/90, stream.pkg.dts/90)
-		}
-		stream.pkg.payload = stream.pkg.payload[:0]
+	next := bytes.Index(frame[at+3:], startCode)
+	if next < 0 {
+		return len(frame)
 	}
-	stream.pkg.payload = append(stream.pkg.payload, stream.pes_pkg.Pes_payload...)
-	stream.pkg.pts = stream.pes_pkg.Pts
-	stream.pkg.dts = stream.pes_pkg.Dts
+	next += at + 3
+	if frame[next-1] == 0x00 {
+		next--
+	}
+	return next
 }
 
-func (demuxer *TSDemuxer) splitH264Frame(stream *tsstream) bool {
-	data := stream.pkg.payload
-	start, sct := codec.FindStartCode(data, 0)
-	datalen := len(data)
-	vcl := 0
-	newAcessUnit := false
-	needUpdate := false
-	frameBeg := start
-	if frameBeg < 0 {
-		frameBeg = 0
+func (demuxer *TSDemuxer) emit(stream *tsstream, frame []byte) {
+	if demuxer.OnFrame != nil {
+		demuxer.OnFrame(stream.cid, frame, stream.pts/90, stream.dts/90)
 	}
-	for start < datalen {
-		if start < 0 || len(data)-start <= int(sct)+1 {
-			break
-		}
-
-		naluType := codec.H264NaluTypeWithoutStartCode(data[start+int(sct):])
-		switch naluType {
-		case codec.H264_NAL_AUD, codec.H264_NAL_SPS,
-			codec.H264_NAL_PPS, codec.H264_NAL_SEI:
-			if vcl > 0 {
-				newAcessUnit = true
-			}
-		case codec.H264_NAL_I_SLICE, codec.H264_NAL_P_SLICE,
-			codec.H264_NAL_SLICE_A, codec.H264_NAL_SLICE_B, codec.H264_NAL_SLICE_C:
-			if vcl > 0 {
-				// bs := codec.NewBitStream(data[start+int(sct)+1:])
-				// sliceHdr := &codec.SliceHeader{}
-				// sliceHdr.Decode(bs)
-				if data[start+int(sct)+1]&0x80 > 0 {
-					newAcessUnit = true
-				}
-			} else {
-				vcl++
-			}
-		}
-
-		if vcl > 0 && newAcessUnit {
-			if demuxer.OnFrame != nil {
-				audLen := 0
-				codec.SplitFrameWithStartCode(data[frameBeg:start], func(nalu []byte) bool {
-					if codec.H264NaluType(nalu) == codec.H264_NAL_AUD {
-						audLen += len(nalu)
-					}
-					return false
-				})
-				demuxer.OnFrame(stream.cid, data[frameBeg+audLen:start], stream.pkg.pts/90, stream.pkg.dts/90)
-			}
-			frameBeg = start
-			needUpdate = true
-			vcl = 0
-			newAcessUnit = false
-		}
-		end, sct2 := codec.FindStartCode(data, start+3)
-		if end < 0 {
-			break
-		}
-		start = end
-		sct = sct2
-	}
-
-	if frameBeg == 0 {
-		return needUpdate
-	}
-	copy(stream.pkg.payload, data[frameBeg:datalen])
-	stream.pkg.payload = stream.pkg.payload[0 : datalen-frameBeg]
-	return needUpdate
 }
 
-func (demuxer *TSDemuxer) splitH265Frame(stream *tsstream) bool {
-	data := stream.pkg.payload
-	start, sct := codec.FindStartCode(data, 0)
-	datalen := len(data)
-	vcl := 0
-	newAcessUnit := false
-	needUpdate := false
-	frameBeg := start
-	if frameBeg < 0 {
-		frameBeg = 0
+// flush passes on the frames that have no next one to end them.
+func (demuxer *TSDemuxer) flush() error {
+	for _, stream := range demuxer.order {
+		if demuxer.OnPES != nil {
+			if err := demuxer.emitPES(stream); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(stream.payload) == 0 {
+			continue
+		}
+		if stream.kind == PES_STREAM_VIDEO {
+			demuxer.emitVideo(stream, stream.payload)
+		} else {
+			demuxer.emit(stream, stream.payload)
+		}
+		stream.payload = stream.payload[:0]
+		stream.scan, stream.started, stream.vcl, stream.begun = 0, false, false, false
 	}
-	for start < datalen {
-		if start < 0 || len(data)-start <= int(sct)+2 {
+	return nil
+}
+
+// whole handles a packet for OnPES.
+func (demuxer *TSDemuxer) whole(stream *tsstream, packet, payload []byte, begins bool) error {
+	counter := packet[3] & 0x0f
+	// The sender marked the packet as damaged, or repeats it.
+	if packet[1]&0x80 != 0 || (stream.begun && counter == stream.counter) {
+		return nil
+	}
+	switch {
+	case begins:
+		if err := demuxer.emitPES(stream); err != nil {
+			return err
+		}
+		// Only a packet that has a header can begin one.
+		stream.begun = len(payload) >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && 9+int(payload[8]) <= len(payload)
+		if stream.begun {
+			stream.timed = payload[7]&0x80 != 0 && payload[8] >= 5
+			stream.payload = append(stream.payload[:0], stream.begin(payload)...)
+		}
+	case stream.begun && counter != (stream.counter+1)&0x0f:
+		stream.begun = false // a part is missing
+	case stream.begun:
+		if len(stream.payload) > maxFrameSize {
+			return errFrameTooLarge
+		}
+		stream.payload = append(stream.payload, payload...)
+	}
+	stream.counter = counter
+	return nil
+}
+
+// emitPES passes on a PES packet that is complete.
+func (demuxer *TSDemuxer) emitPES(stream *tsstream) error {
+	complete := stream.begun && stream.timed && len(stream.payload) > 0
+	stream.begun = false
+	if !complete {
+		return nil
+	}
+	return demuxer.OnPES(stream.pid, stream.cid, stream.payload, stream.pesPts, stream.pesDts)
+}
+
+// describe decodes a packet for OnTSPacket.
+func (demuxer *TSDemuxer) describe(packet []byte) (err error) {
+	defer func() {
+		if cause := recover(); cause != nil {
+			err = fmt.Errorf("mpegts: a damaged packet: %v", cause)
+		}
+	}()
+	bs := codec.NewBitStream(packet)
+	var pkg TSPacket
+	if err = pkg.DecodeHeader(bs); err != nil {
+		return err
+	}
+	begins := pkg.Payload_unit_start_indicator == 1
+	switch _, isProgram := demuxer.programs[pkg.PID]; {
+	case pkg.PID == uint16(TS_PID_Nil):
+		return nil
+	case pkg.PID == uint16(TS_PID_PAT) || isProgram:
+		id := TS_TID_PAS
+		if isProgram {
+			id = TS_TID_PMS
+		}
+		if begins {
+			bs.SkipBits(8) // pointer field
+		}
+		if pkg.Payload, err = ReadSection(id, bs); err != nil {
+			return err
+		}
+	default:
+		stream := demuxer.streams[pkg.PID]
+		if stream == nil {
 			break
 		}
-		naluType := codec.H265NaluTypeWithoutStartCode(data[start+int(sct):])
-		switch naluType {
-		case codec.H265_NAL_AUD, codec.H265_NAL_SPS,
-			codec.H265_NAL_PPS, codec.H265_NAL_VPS, codec.H265_NAL_SEI:
-			if vcl > 0 {
-				newAcessUnit = true
+		if begins {
+			// A header that goes on in the next packet is fine.
+			if err = stream.pes.Decode(bs); err != nil && (!errors.Is(err, errNeedMore) || stream.pes.Pes_payload == nil) {
+				return err
 			}
-		case codec.H265_NAL_Slice_TRAIL_N, codec.H265_NAL_LICE_TRAIL_R,
-			codec.H265_NAL_SLICE_TSA_N, codec.H265_NAL_SLICE_TSA_R,
-			codec.H265_NAL_SLICE_STSA_N, codec.H265_NAL_SLICE_STSA_R,
-			codec.H265_NAL_SLICE_RADL_N, codec.H265_NAL_SLICE_RADL_R,
-			codec.H265_NAL_SLICE_RASL_N, codec.H265_NAL_SLICE_RASL_R,
-			codec.H265_NAL_SLICE_BLA_W_LP, codec.H265_NAL_SLICE_BLA_W_RADL,
-			codec.H265_NAL_SLICE_BLA_N_LP, codec.H265_NAL_SLICE_IDR_W_RADL,
-			codec.H265_NAL_SLICE_IDR_N_LP, codec.H265_NAL_SLICE_CRA:
-			if vcl > 0 {
-				// bs := codec.NewBitStream(data[start+int(sct)+2:])
-				// sliceHdr := &codec.SliceHeader{}
-				// sliceHdr.Decode(bs)
-				// if sliceHdr.First_mb_in_slice == 0 {
-				//     newAcessUnit = true
-				// }
-				if data[start+int(sct)+2]&0x80 > 0 {
-					newAcessUnit = true
-				}
-			} else {
-				vcl++
-			}
+			pkg.Payload = stream.pes
+		} else {
+			stream.pes.Pes_payload = bs.RemainData()
+			pkg.Payload = bs.RemainData()
 		}
-
-		if vcl > 0 && newAcessUnit {
-			if demuxer.OnFrame != nil {
-				audLen := 0
-				codec.SplitFrameWithStartCode(data[frameBeg:start], func(nalu []byte) bool {
-					if codec.H265NaluType(nalu) == codec.H265_NAL_AUD {
-						audLen = len(nalu)
-					}
-					return false
-				})
-				demuxer.OnFrame(stream.cid, data[frameBeg+audLen:start], stream.pkg.pts/90, stream.pkg.dts/90)
-			}
-			frameBeg = start
-			needUpdate = true
-			vcl = 0
-			newAcessUnit = false
-		}
-
-		end, sct2 := codec.FindStartCode(data, start+3)
-		if end < 0 {
-			break
-		}
-		start = end
-		sct = sct2
 	}
-
-	if frameBeg == 0 {
-		return needUpdate
-	}
-	copy(stream.pkg.payload, data[frameBeg:datalen])
-	stream.pkg.payload = stream.pkg.payload[0 : datalen-frameBeg]
-	return needUpdate
+	demuxer.OnTSPacket(&pkg)
+	return nil
 }

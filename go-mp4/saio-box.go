@@ -48,49 +48,65 @@ func (s *SaioBox) Decode(r io.Reader, size uint32) error {
 
 func decodeSaioBox(demuxer *MovDemuxer, size uint32) error {
 	saio := SaioBox{Box: new(FullBox)}
-	err := saio.Decode(demuxer.reader, size)
+	if err := saio.Decode(demuxer.reader, size); err != nil {
+		return err
+	}
+	track := demuxer.currentTrack
+	if track == nil {
+		return errors.New("current track is nil")
+	}
+	if len(saio.Offset) == 0 || len(track.subSamples) > 0 || track.lastSaiz == nil {
+		return nil
+	}
+	// The information is somewhere else in the file.
+	back, err := demuxer.reader.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
-	if demuxer.currentTrack == nil {
-		return errors.New("current track is nil")
+	if _, err = demuxer.reader.Seek(demuxer.moofOffset+saio.Offset[0], io.SeekStart); err != nil {
+		return err
 	}
-	if len(saio.Offset) > 0 && len(demuxer.currentTrack.subSamples) == 0 {
-		var currentOffset int64
-		currentOffset, err = demuxer.reader.Seek(0, io.SeekCurrent)
+	saiz := track.lastSaiz
+	for i := uint32(0); i < saiz.SampleCount; i++ {
+		sampleSize := saiz.DefaultSampleInfoSize
+		if sampleSize == 0 {
+			sampleSize = saiz.SampleInfo[i]
+		}
+		buf := make([]byte, sampleSize)
+		if _, err = io.ReadFull(demuxer.reader, buf); err != nil {
+			return err
+		}
+		entry, err := parseAuxInfo(buf)
 		if err != nil {
 			return err
 		}
-		demuxer.reader.Seek(demuxer.moofOffset+saio.Offset[0], io.SeekStart)
-		saiz := demuxer.currentTrack.lastSaiz
-		for i := uint32(0); i < saiz.SampleCount; i++ {
-			sampleSize := saiz.DefaultSampleInfoSize
-			if saiz.DefaultSampleInfoSize == 0 {
-				sampleSize = saiz.SampleInfo[i]
-			}
-			buf := make([]byte, sampleSize)
-			demuxer.reader.Read(buf)
-			var se sencEntry
-			se.iv = make([]byte, 16)
-			copy(se.iv, buf[:8])
-			if sampleSize == 8 {
-				demuxer.currentTrack.subSamples = append(demuxer.currentTrack.subSamples, se)
-				continue
-			}
-			n := 8
-			sampleCount := binary.BigEndian.Uint16(buf[n:])
-			n += 2
-
-			se.subSamples = make([]subSampleEntry, sampleCount)
-			for j := 0; j < int(sampleCount); j++ {
-				se.subSamples[j].bytesOfClearData = binary.BigEndian.Uint16(buf[n:])
-				n += 2
-				se.subSamples[j].bytesOfProtectedData = binary.BigEndian.Uint32(buf[n:])
-				n += 4
-			}
-			demuxer.currentTrack.subSamples = append(demuxer.currentTrack.subSamples, se)
-		}
-		demuxer.reader.Seek(currentOffset, io.SeekStart)
+		track.subSamples = append(track.subSamples, entry)
 	}
-	return nil
+	_, err = demuxer.reader.Seek(back, io.SeekStart)
+	return err
+}
+
+// parseAuxInfo reads how a sample is encrypted: the IV, and which parts of it are.
+func parseAuxInfo(data []byte) (sencEntry, error) {
+	entry := sencEntry{iv: make([]byte, 16)}
+	if len(data) < 8 {
+		return entry, errDamaged
+	}
+	copy(entry.iv, data[:8])
+	if data = data[8:]; len(data) == 0 {
+		return entry, nil
+	}
+	if len(data) < 2 {
+		return entry, errDamaged
+	}
+	count := int(binary.BigEndian.Uint16(data))
+	if data = data[2:]; len(data) < count*6 {
+		return entry, errDamaged
+	}
+	entry.subSamples = make([]subSampleEntry, count)
+	for i := range entry.subSamples {
+		entry.subSamples[i].bytesOfClearData = binary.BigEndian.Uint16(data[i*6:])
+		entry.subSamples[i].bytesOfProtectedData = binary.BigEndian.Uint32(data[i*6+2:])
+	}
+	return entry, nil
 }

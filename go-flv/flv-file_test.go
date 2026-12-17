@@ -1,3 +1,8 @@
+//go:build live
+
+// These tests need sample files that are not in the repo, and write their output next to
+// them. They only run with -tags live.
+
 package flv
 
 import (

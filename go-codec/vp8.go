@@ -20,7 +20,7 @@ func DecodeFrameTag(frame []byte) (*VP8FrameTag, error) {
 	if len(frame) < 3 {
 		return nil, errors.New("frame bytes < 3")
 	}
-	var tmp uint32 = (uint32(frame[2]) << 16) | (uint32(frame[1]) << 8) | uint32(frame[0])
+	var tmp = (uint32(frame[2]) << 16) | (uint32(frame[1]) << 8) | uint32(frame[0])
 	tag := &VP8FrameTag{}
 	tag.FrameType = tmp & 0x01
 	tag.Version = (tmp >> 1) & 0x07

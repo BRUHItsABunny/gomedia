@@ -1,0 +1,75 @@
+# golangci-lint v2 configuration. Docs: https://golangci-lint.run/docs/configuration/file/
+version: "2"
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    # security
+    - gosec
+    # bodyclose is left out on purpose: it can't see a response body that is closed in
+    # another package, which is how the go-client-library layout works (client sends,
+    # api reads and closes).
+    # complexity
+    - gocyclo
+    - gocognit
+    - funlen
+    - nestif
+    - dupl
+    # correctness
+    - errorlint
+    - misspell
+  settings:
+    gosec:
+      excludes:
+        - G115 # integer conversions: this library takes numbers apart into bits and back
+        - G104 # unchecked errors, which errcheck reports too
+    gocyclo:
+      min-complexity: 20
+    gocognit:
+      min-complexity: 30
+    funlen:
+      lines: 120
+      statements: 80
+    nestif:
+      min-complexity: 6
+    dupl:
+      threshold: 150
+  exclusions:
+    # Skip files with a "Code generated ... DO NOT EDIT." header, such as *.pb.go.
+    generated: lax
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # Tests are long and repetitive by nature, and may use weak randomness or fixed credentials.
+      # A copy of the old code, to compare with.
+      - path: reference_.*_test\.go
+        linters: [nestif, ineffassign, errcheck, staticcheck, unused, dupl]
+      # Two tables that look alike.
+      - path: go-mp4/(ctts|stts)-box\.go|go-mpeg2/ts-muxer\.go
+        linters: [dupl]
+      # This Seek goes to a time, and is not io.Seeker.
+      - path: go-webm/webm_demuxer\.go
+        text: stdmethods
+        linters: [govet]
+      # Damaging files and making samples is only for tests.
+      - path: internal/testmedia/
+        linters: [gosec, gocognit]
+      - path: _test\.go
+        linters:
+          - funlen
+          - dupl
+          - gocyclo
+          - gocognit
+          - gosec
+
+issues:
+  # A function over several limits is reported for each of them, not only for one.
+  uniq-by-line: false
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: lax

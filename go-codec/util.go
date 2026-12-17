@@ -45,7 +45,7 @@ func SplitFrame(frames []byte, onFrame func(nalu []byte) bool) {
 			}
 			break
 		}
-		if onFrame != nil && onFrame(frames[beg+int(sc):end]) == false {
+		if onFrame != nil && !onFrame(frames[beg+int(sc):end]) {
 			break
 		}
 		beg = end
@@ -63,7 +63,7 @@ func SplitFrameWithStartCode(frames []byte, onFrame func(nalu []byte) bool) {
 			}
 			break
 		}
-		if onFrame != nil && (beg+int(sc)) < end && onFrame(frames[beg:end]) == false {
+		if onFrame != nil && (beg+int(sc)) < end && !onFrame(frames[beg:end]) {
 			break
 		}
 		beg = end
@@ -71,13 +71,21 @@ func SplitFrameWithStartCode(frames []byte, onFrame func(nalu []byte) bool) {
 	}
 }
 
+// SplitAACFrame calls onFrame for every frame in frames, which have an ADTS header each.
 func SplitAACFrame(frames []byte, onFrame func(aac []byte)) {
-	var adts ADTS_Frame_Header
-	start := FindSyncword(frames, 0)
-	for start >= 0 {
-		adts.Decode(frames[start:])
-		onFrame(frames[start : start+int(adts.Variable_Header.Frame_length)])
-		start = FindSyncword(frames, start+int(adts.Variable_Header.Frame_length))
+	for start := FindSyncword(frames, 0); start >= 0; {
+		left := frames[start:]
+		if len(left) < 7 {
+			return
+		}
+		size := int(left[3]&0x03)<<11 | int(left[4])<<3 | int(left[5]>>5)
+		if size < 7 || size > len(left) {
+			// This is no frame, or the rest of it is missing.
+			start = FindSyncword(frames, start+1)
+			continue
+		}
+		onFrame(left[:size])
+		start = FindSyncword(frames, start+size)
 	}
 }
 
@@ -238,9 +246,8 @@ var crc32table [256]uint32 = [256]uint32{
 }
 
 func CalcCrc32(crc uint32, buffer []byte) uint32 {
-	var i int = 0
-	for i = 0; i < len(buffer); i++ {
-		crc = crc32table[(crc^uint32(buffer[i]))&0xff] ^ (crc >> 8)
+	for _, b := range buffer {
+		crc = crc32table[(crc^uint32(b))&0xff] ^ (crc >> 8)
 	}
 	return crc
 }

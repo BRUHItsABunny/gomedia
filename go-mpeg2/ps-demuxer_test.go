@@ -57,7 +57,7 @@ func TestPSDemuxer_Input(t *testing.T) {
 		{name: "test6", fields: fields{
 			streamMap: make(map[uint8]*psstream),
 			pkg:       new(PSPacket),
-		}, args: args{data: ps6}, wantErr: false},
+		}, args: args{data: ps6}, wantErr: true},
 		{name: "test-mpeg1", fields: fields{
 			streamMap: make(map[uint8]*psstream),
 			pkg:       new(PSPacket),

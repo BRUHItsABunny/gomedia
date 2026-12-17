@@ -150,7 +150,7 @@ func (tkhd *TrackHeaderBox) Encode() (int, []byte) {
 	offset += 2
 	binary.BigEndian.PutUint16(buf[offset:], tkhd.Volume)
 	offset += 4
-	for i, _ := range tkhd.Matrix {
+	for i := range tkhd.Matrix {
 		binary.BigEndian.PutUint32(buf[offset:], tkhd.Matrix[i])
 		offset += 4
 	}
@@ -163,6 +163,9 @@ func (tkhd *TrackHeaderBox) Encode() (int, []byte) {
 func makeTkhdBox(track *mp4track) []byte {
 	tkhd := NewTrackHeaderBox()
 	tkhd.Duration = uint64(track.duration)
+	if track.showing.length > 0 {
+		tkhd.Duration = track.showing.delay + track.showing.length
+	}
 	tkhd.Track_ID = track.trackId
 	//  flags is a 24-bit integer with flags; the following values are defined:
 	// Track_enabled: Indicates that the track is enabled. Flag value is 0x000001. A disabled track (the low bit is zero) is treated as if it were not present.

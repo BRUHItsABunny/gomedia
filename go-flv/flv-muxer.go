@@ -97,7 +97,7 @@ func (muxer *AVCMuxer) Write(frames []byte, pts uint32, dts uint32) [][]byte {
 				naluCopy := make([]byte, len(nalu))
 				copy(naluCopy, nalu)
 				muxer.spsset[spsid] = naluCopy
-				muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+				muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 			}
 		case codec.H264_NAL_PPS:
 			ppsid := codec.GetPPSIdWithStartCode(nalu)
@@ -107,7 +107,7 @@ func (muxer *AVCMuxer) Write(frames []byte, pts uint32, dts uint32) [][]byte {
 				naluCopy := make([]byte, len(nalu))
 				copy(naluCopy, nalu)
 				muxer.ppsset[ppsid] = naluCopy
-				muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+				muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 			}
 		default:
 			if naltype <= codec.H264_NAL_I_SLICE {
@@ -116,7 +116,7 @@ func (muxer *AVCMuxer) Write(frames []byte, pts uint32, dts uint32) [][]byte {
 					isKey = true
 				}
 			}
-			muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+			muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 		}
 		return true
 	})
@@ -168,19 +168,19 @@ func (muxer *HevcMuxer) Write(frames []byte, pts uint32, dts uint32) [][]byte {
 		switch naltype {
 		case codec.H265_NAL_SPS:
 			muxer.hvcc.UpdateSPS(nalu)
-			muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+			muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 		case codec.H265_NAL_PPS:
 			muxer.hvcc.UpdatePPS(nalu)
-			muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+			muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 		case codec.H265_NAL_VPS:
 			muxer.hvcc.UpdateVPS(nalu)
-			muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+			muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 		default:
 			if naltype >= 16 && naltype <= 21 {
 				isKey = true
 			}
 			vcl = codec.IsH265VCLNaluType(naltype)
-			muxer.cache = append(muxer.cache, codec.ConvertAnnexBToAVCC(nalu)...)
+			muxer.cache = codec.AppendAVCC(muxer.cache, nalu)
 		}
 		return true
 	})

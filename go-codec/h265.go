@@ -261,7 +261,7 @@ func (sps *H265RawSPS) Decode(nalu []byte) {
 	}
 	var num_delta_pocs [64]uint32
 	for i := 0; i < int(num_short_term_ref_pic_sets); i++ {
-		parse_rps(i, num_short_term_ref_pic_sets, num_delta_pocs, bs)
+		parse_rps(i, num_short_term_ref_pic_sets, &num_delta_pocs, bs)
 	}
 	if bs.GetBit() == 1 {
 		num_long_term_ref_pics_sps := bs.ReadUE()
@@ -398,41 +398,39 @@ func skip_hrd_parameters(cprms_present_flag uint8, max_sub_layers_minus1 uint32,
 		}
 	}
 	for i := 0; i <= int(max_sub_layers_minus1); i++ {
-		fixed_pic_rate_general_flag := bs.GetBit()
-		fixed_pic_rate_within_cvs_flag := uint8(0)
-		low_delay_hrd_flag := uint8(0)
-		cpb_cnt_minus1 := uint32(0)
-		if fixed_pic_rate_general_flag == 0 {
-			fixed_pic_rate_within_cvs_flag = bs.GetBit()
+		// A rate that is fixed in general is also fixed within the sequence.
+		fixed_pic_rate := bs.GetBit() == 1
+		if !fixed_pic_rate {
+			fixed_pic_rate = bs.GetBit() == 1
 		}
-		if fixed_pic_rate_within_cvs_flag == 1 {
+		low_delay_hrd_flag := uint8(0)
+		cpb_cnt := uint64(1)
+		if fixed_pic_rate {
 			bs.ReadUE()
 		} else {
 			low_delay_hrd_flag = bs.GetBit()
 		}
 		if low_delay_hrd_flag == 0 {
-			cpb_cnt_minus1 = uint32(bs.ReadUE())
-			if cpb_cnt_minus1 > 31 {
+			cpb_cnt = bs.ReadUE() + 1
+			if cpb_cnt > 32 {
 				panic("cpb_cnt_minus1 > 31")
 			}
 		}
-		skip_sub_layer_hrd_parameters := func() {
-			for i := 0; i < int(cpb_cnt_minus1); i++ {
-				bs.ReadUE()
-				bs.ReadUE()
-				if sub_pic_hrd_params_present_flag == 1 {
-					bs.ReadUE()
-					bs.ReadUE()
-				}
-				bs.SkipBits(1)
-			}
+		for j := uint8(0); j < nal_hrd_parameters_present_flag+vcl_hrd_parameters_present_flag; j++ {
+			skip_sub_layer_hrd_parameters(cpb_cnt, sub_pic_hrd_params_present_flag == 1, bs)
 		}
-		if nal_hrd_parameters_present_flag == 1 {
-			skip_sub_layer_hrd_parameters()
+	}
+}
+
+func skip_sub_layer_hrd_parameters(cpb_cnt uint64, sub_pic bool, bs *BitStream) {
+	for ; cpb_cnt > 0; cpb_cnt-- {
+		bs.ReadUE()
+		bs.ReadUE()
+		if sub_pic {
+			bs.ReadUE()
+			bs.ReadUE()
 		}
-		if vcl_hrd_parameters_present_flag == 1 {
-			skip_sub_layer_hrd_parameters()
-		}
+		bs.SkipBits(1)
 	}
 }
 
@@ -458,9 +456,9 @@ func scaling_list_data(bs *BitStream) {
 	}
 }
 
-func parse_rps(rps_idx int, nums_rps uint64, num_delta_pocs [64]uint32, bs *BitStream) {
+func parse_rps(rps_idx int, nums_rps uint64, num_delta_pocs *[64]uint32, bs *BitStream) {
 	if rps_idx > 0 && bs.GetBit() > 0 {
-		if rps_idx > int(nums_rps) {
+		if rps_idx > int(nums_rps) || rps_idx >= len(num_delta_pocs) {
 			panic("rps_idx > int(nums_rps)")
 		}
 		bs.SkipBits(1)
@@ -468,7 +466,7 @@ func parse_rps(rps_idx int, nums_rps uint64, num_delta_pocs [64]uint32, bs *BitS
 		num_delta_pocs[rps_idx] = 0
 		for i := uint32(0); i <= num_delta_pocs[rps_idx-1]; i++ {
 			var use_delta_flag uint8
-			var used_by_curr_pic_flag uint8 = bs.GetBit()
+			var used_by_curr_pic_flag = bs.GetBit()
 			if used_by_curr_pic_flag == 0 {
 				use_delta_flag = bs.GetBit()
 			}
@@ -479,9 +477,10 @@ func parse_rps(rps_idx int, nums_rps uint64, num_delta_pocs [64]uint32, bs *BitS
 	} else {
 		num_negative_pics := bs.ReadUE()
 		num_positive_pics := bs.ReadUE()
-		if (num_negative_pics+num_positive_pics)*2 > uint64(bs.RemainBits()) {
+		if num_negative_pics > 16 || num_positive_pics > 16 || (num_negative_pics+num_positive_pics)*2 > uint64(bs.RemainBits()) {
 			panic("(num_negative_pics + num_positive_pics) * 2> uint64(bs.RemainBits())")
 		}
+		num_delta_pocs[rps_idx] = uint32(num_negative_pics + num_positive_pics)
 		for i := 0; i < int(num_negative_pics); i++ {
 			bs.ReadUE()
 			bs.SkipBits(1)
@@ -767,63 +766,40 @@ func (hvcc *HEVCRecordConfiguration) Decode(hevc []byte) {
 	}
 }
 
+// updateSet adds a parameter set, in the place of the one with the same id if there is one.
+// It tells if that changed anything.
+func (hvcc *HEVCRecordConfiguration) updateSet(kind H265_NAL_TYPE, set []byte, id uint64, readID func([]byte) uint64) bool {
+	unit := &NalUnit{Nalu: append([]byte(nil), set...), NalUnitLength: uint16(len(set))}
+	for _, array := range hvcc.Arrays {
+		if array.NAL_unit_type != uint8(kind) {
+			continue
+		}
+		for i, old := range array.NalUnits {
+			if readID(old.Nalu) == id {
+				array.NalUnits[i] = unit
+				return !bytes.Equal(old.Nalu, set)
+			}
+		}
+		array.NalUnits = append(array.NalUnits, unit)
+		array.NumNalus = uint16(len(array.NalUnits))
+		return true
+	}
+	hvcc.Arrays = append(hvcc.Arrays, &HVCCNALUnitArray{
+		Array_completeness: 1,
+		NAL_unit_type:      uint8(kind),
+		NumNalus:           1,
+		NalUnits:           []*NalUnit{unit},
+	})
+	return true
+}
+
 func (hvcc *HEVCRecordConfiguration) UpdateSPS(sps []byte) {
 	start, sc := FindStartCode(sps, 0)
 	sps = sps[start+int(sc):]
 	var rawsps H265RawSPS
 	rawsps.Decode(sps)
 	spsid := rawsps.Sps_seq_parameter_set_id
-	var needUpdate bool = false
-	i := 0
-	for ; i < len(hvcc.Arrays); i++ {
-		arrays := hvcc.Arrays[i]
-		if arrays.NAL_unit_type != uint8(H265_NAL_SPS) {
-			continue
-		}
-		j := 0
-		for ; j < len(arrays.NalUnits); j++ {
-			if spsid != GetH265SPSId(arrays.NalUnits[j].Nalu) {
-				continue
-			}
-			//find the same sps nalu
-			if arrays.NalUnits[j].NalUnitLength == uint16(len(sps)) && bytes.Equal(arrays.NalUnits[j].Nalu, sps) {
-				return
-			}
-			tmpsps := make([]byte, len(sps))
-			copy(tmpsps, sps)
-			arrays.NalUnits[j].Nalu = tmpsps
-			arrays.NalUnits[j].NalUnitLength = uint16(len(tmpsps))
-			needUpdate = true
-			break
-		}
-		if j == len(arrays.NalUnits) {
-			nalu := &NalUnit{
-				Nalu:          make([]byte, len(sps)),
-				NalUnitLength: uint16(len(sps)),
-			}
-			copy(nalu.Nalu, sps)
-			arrays.NalUnits = append(arrays.NalUnits, nalu)
-			needUpdate = true
-		}
-		break
-	}
-	if i == len(hvcc.Arrays) {
-		nua := &HVCCNALUnitArray{
-			Array_completeness: 1,
-			NAL_unit_type:      33,
-			NumNalus:           1,
-			NalUnits:           make([]*NalUnit, 1),
-		}
-		nu := &NalUnit{
-			NalUnitLength: uint16(len(sps)),
-			Nalu:          make([]byte, len(sps)),
-		}
-		copy(nu.Nalu, sps)
-		nua.NalUnits[0] = nu
-		hvcc.Arrays = append(hvcc.Arrays, nua)
-		needUpdate = true
-	}
-	if needUpdate {
+	if hvcc.updateSet(H265_NAL_SPS, sps, spsid, GetH265SPSId) {
 		hvcc.NumTemporalLayers = uint8(Max(int(hvcc.NumTemporalLayers), int(rawsps.Sps_max_sub_layers_minus1+1)))
 		hvcc.TemporalIdNested = rawsps.Sps_temporal_id_nesting_flag
 		hvcc.ChromaFormat = uint8(rawsps.Chroma_format_idc)
@@ -840,57 +816,7 @@ func (hvcc *HEVCRecordConfiguration) UpdatePPS(pps []byte) {
 	var rawpps H265RawPPS
 	rawpps.Decode(pps)
 	ppsid := rawpps.Pps_pic_parameter_set_id
-	var needUpdate bool = false
-	i := 0
-	for ; i < len(hvcc.Arrays); i++ {
-		arrays := hvcc.Arrays[i]
-		if arrays.NAL_unit_type != uint8(H265_NAL_PPS) {
-			continue
-		}
-		j := 0
-		for ; j < len(arrays.NalUnits); j++ {
-			if ppsid != GetH265PPSId(arrays.NalUnits[j].Nalu) {
-				continue
-			}
-			//find the same sps nalu
-			if arrays.NalUnits[j].NalUnitLength == uint16(len(pps)) && bytes.Equal(arrays.NalUnits[j].Nalu, pps) {
-				return
-			}
-			tmppps := make([]byte, len(pps))
-			copy(tmppps, pps)
-			arrays.NalUnits[j].Nalu = tmppps
-			arrays.NalUnits[j].NalUnitLength = uint16(len(tmppps))
-			needUpdate = true
-			break
-		}
-		if j == len(arrays.NalUnits) {
-			nalu := &NalUnit{
-				Nalu:          make([]byte, len(pps)),
-				NalUnitLength: uint16(len(pps)),
-			}
-			copy(nalu.Nalu, pps)
-			arrays.NalUnits = append(arrays.NalUnits, nalu)
-			needUpdate = true
-		}
-		break
-	}
-	if i == len(hvcc.Arrays) {
-		nua := &HVCCNALUnitArray{
-			Array_completeness: 1,
-			NAL_unit_type:      34,
-			NumNalus:           1,
-			NalUnits:           make([]*NalUnit, 1),
-		}
-		nu := &NalUnit{
-			NalUnitLength: uint16(len(pps)),
-			Nalu:          make([]byte, len(pps)),
-		}
-		copy(nu.Nalu, pps)
-		nua.NalUnits[0] = nu
-		hvcc.Arrays = append(hvcc.Arrays, nua)
-		needUpdate = true
-	}
-	if needUpdate {
+	if hvcc.updateSet(H265_NAL_PPS, pps, ppsid, GetH265PPSId) {
 		if rawpps.Entropy_coding_sync_enabled_flag == 1 && rawpps.Tiles_enabled_flag == 1 {
 			hvcc.ParallelismType = 0
 		} else if rawpps.Entropy_coding_sync_enabled_flag == 1 {
@@ -909,57 +835,7 @@ func (hvcc *HEVCRecordConfiguration) UpdateVPS(vps []byte) {
 	var rawvps VPS
 	rawvps.Decode(vps)
 	vpsid := rawvps.Vps_video_parameter_set_id
-	var needUpdate bool = false
-	i := 0
-	for ; i < len(hvcc.Arrays); i++ {
-		arrays := hvcc.Arrays[i]
-		if arrays.NAL_unit_type != uint8(H265_NAL_VPS) {
-			continue
-		}
-		j := 0
-		for ; j < len(arrays.NalUnits); j++ {
-			if vpsid != GetVPSId(arrays.NalUnits[j].Nalu) {
-				continue
-			}
-			//find the same sps nalu
-			if arrays.NalUnits[j].NalUnitLength == uint16(len(vps)) && bytes.Equal(arrays.NalUnits[j].Nalu, vps) {
-				return
-			}
-			tmpvps := make([]byte, len(vps))
-			copy(tmpvps, vps)
-			arrays.NalUnits[j].Nalu = tmpvps
-			arrays.NalUnits[j].NalUnitLength = uint16(len(tmpvps))
-			needUpdate = true
-			break
-		}
-		if j == len(arrays.NalUnits) {
-			nalu := &NalUnit{
-				Nalu:          make([]byte, len(vps)),
-				NalUnitLength: uint16(len(vps)),
-			}
-			copy(nalu.Nalu, vps)
-			arrays.NalUnits = append(arrays.NalUnits, nalu)
-			needUpdate = true
-		}
-		break
-	}
-	if i == len(hvcc.Arrays) {
-		nua := &HVCCNALUnitArray{
-			Array_completeness: 1,
-			NAL_unit_type:      32,
-			NumNalus:           1,
-			NalUnits:           make([]*NalUnit, 1),
-		}
-		nu := &NalUnit{
-			NalUnitLength: uint16(len(vps)),
-			Nalu:          make([]byte, len(vps)),
-		}
-		copy(nu.Nalu, vps)
-		nua.NalUnits[0] = nu
-		hvcc.Arrays = append(hvcc.Arrays, nua)
-		needUpdate = true
-	}
-	if needUpdate {
+	if hvcc.updateSet(H265_NAL_VPS, vps, uint64(vpsid), func(set []byte) uint64 { return uint64(GetVPSId(set)) }) {
 		hvcc.NumTemporalLayers = uint8(Max(int(hvcc.NumTemporalLayers), int(rawvps.Vps_max_layers_minus1+1)))
 		hvcc.updatePtl(rawvps.Ptl)
 	}

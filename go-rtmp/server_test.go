@@ -1,3 +1,7 @@
+//go:build live
+
+// These tests wait for a client on port 1935. They only run with -tags live.
+
 package rtmp
 
 import (

@@ -324,14 +324,15 @@ func makeStsd(track *mp4track, handler_type HandlerType) []byte {
 		extraData = track.extraData
 	}
 
-	if track.cid == MP4_CODEC_H264 {
+	switch track.cid {
+	case MP4_CODEC_H264:
 		avbox = makeAvcCBox(extraData)
-	} else if track.cid == MP4_CODEC_H265 {
+	case MP4_CODEC_H265:
 		avbox = makeHvcCBox(extraData)
-	} else if track.cid == MP4_CODEC_AAC || track.cid == MP4_CODEC_MP2 || track.cid == MP4_CODEC_MP3 {
+	case MP4_CODEC_AAC, MP4_CODEC_MP2, MP4_CODEC_MP3:
 		avbox = makeEsdsBox(track.trackId, track.cid, extraData)
-	} else if track.cid == MP4_CODEC_OPUS {
-		avbox = makeOpusSpecificBox(extraData)
+	case MP4_CODEC_OPUS:
+		avbox = makeOpusSpecificBox(track, extraData)
 	}
 
 	var se []byte

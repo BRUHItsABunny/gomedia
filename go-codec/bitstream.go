@@ -54,7 +54,7 @@ func (bs *BitStream) GetBits(n int) uint64 {
 	if bs.bytesOffset >= len(bs.bits) {
 		panic("OUT OF RANGE")
 	}
-	var ret uint64 = 0
+	var ret uint64
 	if 8-bs.bitsOffset >= n {
 		ret = uint64((bs.bits[bs.bytesOffset] >> (8 - bs.bitsOffset - n)) & BitMask[n-1])
 		bs.bitsOffset += n
